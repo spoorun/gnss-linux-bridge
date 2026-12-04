@@ -1,0 +1,52 @@
+# qlocationd-linux
+
+A location daemon for Linux on Qualcomm phones. It talks to the modem's
+GNSS (satellite positioning) engine through Qualcomm's location service
+over QRTR, and passes the positions on:
+
+- to GeoClue, as NMEA sentences on a local socket (GeoClue's network-nmea
+  source), so ordinary Linux apps get satellite positions;
+- to Droidloom's Android apps, through the `org.dmail.Location1` D-Bus
+  interface on the system bus.
+
+Independent project; not made or endorsed by Qualcomm.
+
+## Status
+
+Not yet written. First target: Sony Xperia 1 VI (pdx245, Snapdragon 8
+Gen 3, SM8650) running Arch Linux ARM, as part of
+https://github.com/spoorun/xperia1vi-linux-port.
+
+## Origin and licence
+
+The location code will be built on phonewave's dmail
+(https://github.com/denialwm/phonewave, services/modem/dmail), which is MIT licensed
+("Copyright (c) 2026 Phonewave contributors"). Every file built from it
+keeps that notice and says so.
+
+This project as a whole is licensed under the GNU General Public License,
+version 3 or (at your option) any later version (GPL-3.0-or-later); see
+LICENSE.
+
+## To do
+
+1. Location service client over QRTR (client type 3); the engine runs only
+   while something asks for positions.
+2. Time injection once the system clock is synchronised.
+3. XTRA assistance data from Qualcomm's servers, once a day.
+4. NMEA sentences (GGA, RMC) for GeoClue on a Unix socket; GeoClue's
+   modem GPS source stays off.
+5. `org.dmail.Location1` on the system bus (name `org.dmail`, path
+   `/org/dmail`), open to group `dmail`, for Droidloom.
+6. A warning at start if ModemManager lists GPS on the modem, since
+   ModemManager and this daemon must not both drive the engine.
+7. systemd service, system user, D-Bus policy, Arch Linux package.
+8. Later: a rough starting position for the engine from beaconDB.
+9. Later: optional sharing of positions with other devices on chosen local
+   networks (NMEA over TCP, announced through Avahi), off by default and
+   switched on from a settings page. NMEA over TCP has no password or
+   encryption, so anyone on that network could read the position.
+
+## Authors
+
+Störm (spoorun) assisted by Claude.

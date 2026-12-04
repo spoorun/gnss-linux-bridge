@@ -13,9 +13,11 @@ Independent project; not made or endorsed by Qualcomm.
 
 ## Status
 
-Started 4 December 2026. The daemon, `qlocationd run`, is written but not
-yet tested on a phone; three more commands bring the modem's GNSS engine up
-and check it:
+Started 4 December 2026. The daemon, `qlocationd run`, works with GeoClue
+on the Xperia 1 VI (first test, 4 December 2026, outdoors: GeoClue
+connected when asked for an exact location, the engine got XTRA and a first
+fix after 22 s, and stopped when GeoClue left). Three more commands bring
+the modem's GNSS engine up and check it:
 
 - `qlocationd probe` finds the modem's location service (QMI service 16)
   and reads the engine lock (every field), the operation mode and the

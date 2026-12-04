@@ -72,9 +72,7 @@ Droidloom, Denial, KDE or any other project.
    the position)
 2. [ ] Announce that share through Avahi (so a laptop or tablet on the
    network finds it without setting anything up)
-3. [ ] Share positions over the USB cable with one computer (only the
-   connected computer can read them)
-4. [ ] Packages for:
+3. [ ] Packages for:
    - Arch/Manjaro (AUR)
    - Alpine/Nura (APK)
    - Debian
@@ -251,9 +249,16 @@ LICENSES/MIT-phonewave.txt.
 The 10 s grace period before the engine stops follows titan2-gnss
 (https://github.com/Serlk/titan2-gnss).
 
+Copyright (C) 2026 Störm (spoorun) and the gnss-linux-bridge contributors.
+
 This project as a whole is licensed under the GNU General Public License,
 version 3 or (at your option) any later version (GPL-3.0-or-later); see
 LICENSE.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+details.
 
 ## Authors
 

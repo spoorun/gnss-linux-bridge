@@ -1,5 +1,5 @@
 // gnss-bridged: bridges a GNSS engine to GeoClue and Droidloom (gnss-linux-bridge).
-// Copyright (C) 2026 Störm (spoorun) assisted by Claude.
+// Copyright (C) 2026 Störm (spoorun) and the gnss-linux-bridge contributors.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! LOC requests beyond dmail's location.rs, written from Qualcomm's

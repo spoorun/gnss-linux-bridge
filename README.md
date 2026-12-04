@@ -64,7 +64,15 @@ the modem's GNSS engine up and check it:
   day old, else a fresh download. GeoClue connects to the socket only while
   its NMEA source is in use. Settings come from /etc/qlocationd.conf
   (packaging/qlocationd.conf lists every setting with its default);
-  packaging/geoclue/91-qlocationd.conf points GeoClue at the socket.
+  packaging/geoclue/91-qlocationd.conf points GeoClue at the socket. It
+  also takes the name `org.dmail` on the system bus and serves dmail's
+  `org.dmail.Location1` there, for Droidloom: each bus name that calls
+  Start counts as a reader until it calls Stop or leaves the bus; the
+  properties carry the state, the fix, its accuracies and the satellite
+  list, as dmail's do. packaging/dbus/qlocationd.conf (dmail's policy) lets
+  root own the name and group `dmail` call it; packaging/qlocationd.sysusers
+  makes the group. Checked on a private bus with busctl, 4 December 2026;
+  not yet on the phone.
 - `qlocationd should-start` answers the settings' autostart (for the
   service, later).
 
@@ -87,8 +95,10 @@ The location code will be built on phonewave's dmail
 ("Copyright (c) 2026 Phonewave contributors"). Every file built from it
 keeps that notice and says so. So far src/qrtr.rs, src/qmi.rs,
 src/location.rs and src/xtra.rs are dmail's files, copied unchanged from phonewave commit
-f4a20ad with a header saying so; dmail's licence text is in
-LICENSES/MIT-phonewave.txt.
+f4a20ad with a header saying so; src/nmea.rs and src/bus.rs are dmail's
+with the changes their headers state; packaging/dbus/qlocationd.conf and
+packaging/qlocationd.sysusers are dmail's policy and group line. dmail's
+licence text is in LICENSES/MIT-phonewave.txt.
 
 This project as a whole is licensed under the GNU General Public License,
 version 3 or (at your option) any later version (GPL-3.0-or-later); see
@@ -98,7 +108,7 @@ LICENSE.
 
 1. Location service client over QRTR (client type 1 since 4 December 2026,
    first planned as 3); the engine runs only while something asks for
-   positions. Written; the daemon not yet tested.
+   positions. Done; tested with GeoClue on the Xperia 1 VI, 4 December 2026.
 2. Time injection once the system clock is synchronised. Done.
 3. XTRA assistance data from Qualcomm's servers, once a day, with two
    settings on a settings page: the download address, so that a mirror can
@@ -107,12 +117,15 @@ LICENSE.
    address once a day. Downloads and the settings file done; the settings
    page to come (item 10).
 4. NMEA sentences (GGA, RMC) for GeoClue on a Unix socket; GeoClue's
-   modem GPS source stays off. Written; not yet tested.
+   modem GPS source stays off. Done; tested on the Xperia 1 VI, 4 December
+   2026.
 5. `org.dmail.Location1` on the system bus (name `org.dmail`, path
-   `/org/dmail`), open to group `dmail`, for Droidloom.
+   `/org/dmail`), open to group `dmail`, for Droidloom. Written; checked on
+   a private bus; not yet tested with Droidloom.
 6. A warning at start if ModemManager lists GPS on the modem, since
    ModemManager and this daemon must not both drive the engine.
-7. systemd service, system user, D-Bus policy, Arch Linux package.
+7. systemd service, system user, D-Bus policy, Arch Linux package. D-Bus
+   policy and group written; the rest to come.
 8. Later: a rough starting position for the engine from beaconDB.
 9. Later: optional sharing of positions with other devices on chosen local
    networks (NMEA over TCP, announced through Avahi), off by default and

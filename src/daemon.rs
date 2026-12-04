@@ -8,8 +8,8 @@
 // settings.
 
 //! `qlocationd run`: the engine runs while anyone reads positions. Readers
-//! are GeoClue's NMEA source on the socket (stage 4); Droidloom's
-//! Location1 comes later. No position is ever logged.
+//! are GeoClue's NMEA source on the socket, and callers of Location1's
+//! Start on the system bus (Droidloom). No position is ever logged.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ use async_executor::{LocalExecutor, Task};
 use async_io::Timer;
 use futures_lite::future;
 
+use crate::bus::{self, Bus, BusEvent, LocationProps};
 use crate::loc_extra;
 use crate::location;
 use crate::nmea::{self, Feed, ReaderEvent};
@@ -48,6 +49,7 @@ fn log(what: impl std::fmt::Display) {
 
 enum Event {
     Reader(ReaderEvent),
+    Bus(BusEvent),
     Gnss(Message),
     GnssClosed,
     Xtra(Result<Vec<u8>, String>),
@@ -59,6 +61,17 @@ struct Session {
     first_fix: bool,
     status: Option<u32>,
     started: Instant,
+    /// The engine's last satellite list, and the signals its last fix used.
+    satellites: Vec<location::Satellite>,
+    used: Vec<(u16, u64)>,
+}
+
+/// Who reads positions: a connection to the NMEA socket (GeoClue), or a
+/// bus name that called Location1's Start (Droidloom).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Reader {
+    Nmea(u64),
+    Bus(String),
 }
 
 struct Daemon {
@@ -66,7 +79,8 @@ struct Daemon {
     ex: Rc<LocalExecutor<'static>>,
     tx: Sender<Event>,
     feed: Option<Feed>,
-    readers: HashSet<u64>,
+    bus: Option<Bus>,
+    readers: HashSet<Reader>,
     session: Option<Session>,
     xtra_busy: bool,
     xtra_failed: Option<Instant>,
@@ -98,6 +112,7 @@ async fn main_loop(settings: Settings, ex: Rc<LocalExecutor<'static>>) -> ExitCo
         ex: ex.clone(),
         tx: tx.clone(),
         feed: None,
+        bus: None,
         readers: HashSet::new(),
         session: None,
         xtra_busy: false,
@@ -126,8 +141,34 @@ async fn main_loop(settings: Settings, ex: Rc<LocalExecutor<'static>>) -> ExitCo
             log("no NMEA socket: GeoClue cannot read positions");
         }
     }
-    if d.feed.is_none() {
-        log("nothing can read positions (Droidloom's Location1 is not written yet): stopping");
+    if d.settings.droidloom {
+        let (btx, brx) = async_channel::unbounded::<BusEvent>();
+        match Bus::serve(&ex, btx, "off").await {
+            Ok(b) => {
+                log(format!(
+                    "serving {} on {} at {} (Droidloom)",
+                    "org.dmail.Location1",
+                    bus::NAME,
+                    bus::PATH
+                ));
+                d.bus = Some(b);
+                let tx2 = tx.clone();
+                ex.spawn(async move {
+                    while let Ok(e) = brx.recv().await {
+                        if tx2.send(Event::Bus(e)).await.is_err() {
+                            return;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(e) => log(format!(
+                "no Location1 on the system bus, so Droidloom cannot read positions: {e}"
+            )),
+        }
+    }
+    if d.feed.is_none() && d.bus.is_none() {
+        log("nothing can read positions: stopping");
         return ExitCode::FAILURE;
     }
 
@@ -157,7 +198,7 @@ fn describe(s: &Settings) {
     let on = |b: bool| if b { "on" } else { "off" };
     log(format!(
         "settings: GNSS {}, client type {}, XTRA {} ({} servers), GeoClue feed {} ({}), \
-         Droidloom feed {} (not written yet), starting position from beaconDB {} (not written yet), \
+         Droidloom feed {}, starting position from beaconDB {} (not written yet), \
          start at boot {} (applies once the service is installed)",
         on(s.gnss),
         s.client_type,
@@ -221,26 +262,51 @@ impl Daemon {
     async fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Reader(ReaderEvent::Came(id)) => {
-                self.readers.insert(id);
+                self.readers.insert(Reader::Nmea(id));
                 log(format!(
                     "reader {id} came (GeoClue's NMEA source); {} now",
                     self.readers.len()
                 ));
                 if self.session.is_none() {
-                    self.start_engine().await;
+                    let _ = self.start_engine().await;
                 }
             }
             Event::Reader(ReaderEvent::Went(id)) => {
-                self.readers.remove(&id);
-                log(format!("reader {id} went; {} left", self.readers.len()));
-                if self.readers.is_empty() {
-                    self.stop_engine().await;
+                self.reader_went(Reader::Nmea(id)).await;
+            }
+            Event::Bus(BusEvent::Start(name, reply)) => {
+                let added = self.readers.insert(Reader::Bus(name.clone()));
+                if added {
+                    log(format!(
+                        "bus client {name} asked to start (Location1); {} readers now",
+                        self.readers.len()
+                    ));
+                }
+                let mut answer = Ok(());
+                if self.session.is_none()
+                    && let Err(e) = self.start_engine().await
+                {
+                    if added {
+                        self.readers.remove(&Reader::Bus(name));
+                    }
+                    answer = Err(bus::Error::Failed(e));
+                }
+                let _ = reply.try_send(answer);
+            }
+            Event::Bus(BusEvent::Stop(name, reply)) => {
+                self.reader_went(Reader::Bus(name)).await;
+                let _ = reply.try_send(Ok(()));
+            }
+            Event::Bus(BusEvent::NameLost(name)) => {
+                if self.readers.contains(&Reader::Bus(name.clone())) {
+                    self.reader_went(Reader::Bus(name)).await;
                 }
             }
             Event::Gnss(msg) => self.on_gnss(msg).await,
             Event::GnssClosed => {
                 log("the session's QMI socket closed (modem restart?)");
                 self.session = None;
+                self.publish(|p| *p = LocationProps::with_state("unavailable"));
             }
             Event::Xtra(result) => {
                 self.xtra_busy = false;
@@ -260,10 +326,33 @@ impl Daemon {
         }
     }
 
-    /// dmail's start_gnss: unlock, register, give the time, start.
-    async fn start_engine(&mut self) {
-        let Some(addr) = find_now().await else {
+    /// A reader left: the engine stops with the last one.
+    async fn reader_went(&mut self, reader: Reader) {
+        if !self.readers.remove(&reader) {
             return;
+        }
+        let who = match &reader {
+            Reader::Nmea(id) => format!("reader {id}"),
+            Reader::Bus(name) => format!("bus client {name}"),
+        };
+        log(format!("{who} went; {} left", self.readers.len()));
+        if self.readers.is_empty() {
+            self.stop_engine().await;
+        }
+    }
+
+    /// Changes Location1's properties, where it is served.
+    fn publish(&self, change: impl FnOnce(&mut LocationProps)) {
+        if let Some(b) = &self.bus {
+            b.update_location(change);
+        }
+    }
+
+    /// dmail's start_gnss: unlock, register, give the time, start. The
+    /// error is logged and returned, for Location1's Start.
+    async fn start_engine(&mut self) -> Result<(), String> {
+        let Some(addr) = find_now().await else {
+            return Err("the modem's location service is not listed now".into());
         };
         let started = async {
             let ctl = Client::new(addr).map_err(|e| format!("QMI client: {e}"))?;
@@ -293,12 +382,17 @@ impl Daemon {
                     first_fix: false,
                     status: None,
                     started: Instant::now(),
+                    satellites: Vec::new(),
+                    used: Vec::new(),
                 });
                 log("engine on");
+                self.publish(|p| *p = LocationProps::with_state("searching"));
+                Ok(())
             }
             Err(e) => {
-                log(e);
+                log(&e);
                 lock(addr).await;
+                Err(e)
             }
         }
     }
@@ -316,6 +410,7 @@ impl Daemon {
             lock(addr).await;
         }
         log("engine off");
+        self.publish(|p| *p = LocationProps::with_state("off"));
     }
 
     async fn on_gnss(&mut self, msg: Message) {
@@ -343,6 +438,35 @@ impl Daemon {
                     if let Some(feed) = &self.feed {
                         feed.send(&r);
                     }
+                    if let Some(fix) = bus::bus_fix(&r, unix_now_ms())
+                        && let Some(b) = &self.bus
+                    {
+                        s.used = r.used_signals.clone();
+                        let satellites = bus::bus_satellites(&s.satellites, &s.used);
+                        b.update_location(|p| {
+                            p.state = "fixed".into();
+                            p.fix = Some(fix);
+                            p.satellites_used = r.used;
+                            p.satellites = satellites;
+                        });
+                    }
+                }
+            }
+            location::SATELLITES => {
+                let Some(s) = &mut self.session else {
+                    return;
+                };
+                let Some(b) = &self.bus else {
+                    return;
+                };
+                if let Some(list) = location::parse_satellites(&msg) {
+                    s.satellites = list;
+                    let tracked = location::tracked(&s.satellites);
+                    let satellites = bus::bus_satellites(&s.satellites, &s.used);
+                    b.update_location(|p| {
+                        p.satellites_tracked = tracked;
+                        p.satellites = satellites;
+                    });
                 }
             }
             location::INJECT_TIME_WANTED => {
@@ -504,6 +628,12 @@ fn fetch_xtra(dir: &Path, servers: &[String]) -> Result<Vec<u8>, String> {
     }
     let _ = std::fs::remove_file(&partial);
     Err(failures.join("; "))
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 fn unix_now() -> u64 {

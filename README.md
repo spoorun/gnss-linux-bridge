@@ -23,9 +23,9 @@ for bringing the modem's GNSS engine up:
   lock "all"; operation mode "standalone"; XTRA data 72 h long, starting
   525 h earlier (long expired).
 - `qlocationd test-session [--client-type 1|3] [--xtra DIR] [MINUTES]` unlocks the
-  engine, registers for reports as client type 3 (privileged; or 1,
-  application framework, as Qualcomm's own HAL does) with the client string
-  "HAL", gives the engine the time if the clock is synchronised, runs one
+  engine, registers for reports as client type 1 (application framework, as
+  Qualcomm's own HAL does; the default since 4 December 2026, the only type
+  this modem accepts; or 3, privileged) with the client string "HAL", gives the engine the time if the clock is synchronised, runs one
   session for up to MINUTES (default 10; Ctrl+C, or the terminal closing,
   ends it sooner), prints what the engine reports every 15 s (status,
   satellites heard per system, best signal, satellites used, accuracy,
@@ -43,7 +43,14 @@ for bringing the modem's GNSS engine up:
   XTRA at the start and at 600 s. `--xtra DIR` now gives it XTRA data: the
   file kept in DIR if under a day old, else one downloaded with curl from
   path1-3.xtracloud.net/xtra3grcej.bin (dmail's list, from the OnePlus 12R's
-  stock xtra-daemon) and kept in DIR.
+  stock xtra-daemon) and kept in DIR. Third run, outdoors, type 1 with
+  XTRA: the first injection, right after the session started, was refused
+  (QMI error 0x0001, malformed message); the same file given when the engine
+  asked for it a moment later was taken and covered 168 h. First fix after
+  7 s (±36 m, 8 satellites used), then ±5 m most of the time; up to 33
+  satellites heard (GPS, GLONASS, BeiDou, Galileo, SBAS) and 26 used. A
+  window and no XTRA, against open air with XTRA: two changes at once, so
+  the run does not show which mattered more.
 - `qlocationd lock` locks the engine, should a test session be cut off.
 
 First target: Sony Xperia 1 VI (pdx245, Snapdragon 8 Gen 3, SM8650)

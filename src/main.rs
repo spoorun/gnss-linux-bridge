@@ -37,8 +37,8 @@ probe         find the modem's location service (QMI service 16) and read
               the engine lock (every field), the operation mode and the
               predicted-orbit (XTRA) data the engine holds. Read-only.
 test-session  unlock the engine, register for reports as the given client
-              type (3, privileged, by default; 1, application framework,
-              as Qualcomm's own HAL does) with the client string \"HAL\",
+              type (1, application framework, as Qualcomm's own HAL does,
+              by default; 3, privileged) with the client string \"HAL\",
               give the engine the time, run one session for up to MINUTES
               (default 10; Ctrl+C ends it sooner), print what the engine
               reports without any position, then stop the session and lock
@@ -89,7 +89,7 @@ struct SessionArgs {
 /// `[--client-type 1|3] [--xtra DIR] [MINUTES]`, options in any order.
 fn session_args(mut rest: &[&str]) -> Option<SessionArgs> {
     let mut a = SessionArgs {
-        client_type: 3,
+        client_type: 1,
         xtra_dir: None,
         minutes: 10,
     };
@@ -293,6 +293,8 @@ struct Seen {
     status: Option<u32>,
     satellites: Vec<Satellite>,
     first_fix: Option<Duration>,
+    /// Whether the note that fix session states are no longer printed went out.
+    quiet_noted: bool,
     last: Option<Report>,
     best_accuracy: Option<f64>,
     most_used: u32,
@@ -442,6 +444,18 @@ async fn on_message(ctl: &Client, msg: &Message, seen: &mut Seen, t: Duration) {
         }
         location::INJECT_TIME_WANTED => give_time(ctl, "the engine asks for the time: ").await,
         location::ENGINE_STATE | location::FIX_SESSION_STATE => {
+            // After the first fix the engine ends and starts the fix session
+            // with every report (seen on the Xperia 1 VI): not printed.
+            if msg.id == location::FIX_SESSION_STATE && seen.first_fix.is_some() {
+                if !seen.quiet_noted {
+                    say!(
+                        "{:>4} s  (fix session states change with every report from here; not printed)",
+                        t.as_secs()
+                    );
+                    seen.quiet_noted = true;
+                }
+                return;
+            }
             let what = if msg.id == location::ENGINE_STATE {
                 "engine state"
             } else {
@@ -634,8 +648,9 @@ mod tests {
             xtra_dir: x.map(Into::into),
             minutes: m,
         };
-        assert_eq!(session_args(&[]), Some(a(3, None, 10)));
-        assert_eq!(session_args(&["5"]), Some(a(3, None, 5)));
+        assert_eq!(session_args(&[]), Some(a(1, None, 10)));
+        assert_eq!(session_args(&["5"]), Some(a(1, None, 5)));
+        assert_eq!(session_args(&["--client-type", "3"]), Some(a(3, None, 10)));
         assert_eq!(session_args(&["--client-type", "1"]), Some(a(1, None, 10)));
         assert_eq!(
             session_args(&["--client-type", "1", "--xtra", "/d", "20"]),
@@ -643,7 +658,7 @@ mod tests {
         );
         assert_eq!(
             session_args(&["20", "--xtra", "/d"]),
-            Some(a(3, Some("/d"), 20))
+            Some(a(1, Some("/d"), 20))
         );
         assert_eq!(session_args(&["--client-type", "2"]), None);
         assert_eq!(session_args(&["--xtra"]), None);

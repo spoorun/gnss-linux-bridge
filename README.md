@@ -33,7 +33,11 @@ LICENSE.
 1. Location service client over QRTR (client type 3); the engine runs only
    while something asks for positions.
 2. Time injection once the system clock is synchronised.
-3. XTRA assistance data from Qualcomm's servers, once a day.
+3. XTRA assistance data from Qualcomm's servers, once a day, with two
+   settings on a settings page: the download address, so that a mirror can
+   be used instead of Qualcomm's servers (the default), and a switch to turn
+   the downloads off. A direct download shows Qualcomm the phone's IP
+   address once a day.
 4. NMEA sentences (GGA, RMC) for GeoClue on a Unix socket; GeoClue's
    modem GPS source stays off.
 5. `org.dmail.Location1` on the system bus (name `org.dmail`, path

@@ -13,12 +13,25 @@ Independent project; not made or endorsed by Qualcomm.
 
 ## Status
 
-Started 4 December 2026. For now there is one command, `qlocationd probe`:
-it finds the modem's location service (QMI service 16) and reads the
-engine lock, the operation mode and the predicted-orbit (XTRA) data the
-engine holds. It changes nothing on the modem. The daemon itself is still
-to come (to-do list below). First target: Sony Xperia 1 VI (pdx245,
-Snapdragon 8 Gen 3, SM8650) running Arch Linux ARM, as part of
+Started 4 December 2026. No daemon yet (to-do list below); three commands
+for bringing the modem's GNSS engine up:
+
+- `qlocationd probe` finds the modem's location service (QMI service 16)
+  and reads the engine lock, the operation mode and the predicted-orbit
+  (XTRA) data the engine holds. It changes nothing on the modem. First run
+  on the Xperia 1 VI, 4 December 2026: service version 2 on node 0; engine
+  lock "all"; operation mode "standalone"; XTRA data 72 h long, starting
+  525 h earlier (long expired).
+- `qlocationd test-session [MINUTES]` unlocks the engine, gives it the time
+  if the clock is synchronised, runs one session for up to MINUTES (default
+  10; Ctrl+C, or the terminal closing, ends it sooner), prints what the
+  engine reports every 15 s (status, satellites heard per system, best
+  signal, satellites used, accuracy, never a position), then stops the
+  session and locks the engine again.
+- `qlocationd lock` locks the engine, should a test session be cut off.
+
+First target: Sony Xperia 1 VI (pdx245, Snapdragon 8 Gen 3, SM8650)
+running Arch Linux ARM, as part of
 https://github.com/spoorun/xperia1vi-linux-port.
 
 ## Build

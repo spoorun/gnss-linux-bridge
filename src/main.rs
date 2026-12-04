@@ -6,90 +6,137 @@
 // under the terms of the GNU General Public License as published by the Free
 // Software Foundation, either version 3 of the License, or (at your option)
 // any later version. See LICENSE.
+//
+// The test session follows phonewave dmail's start_gnss, stop_gnss and
+// lock_gnss (services/modem/dmail/src/daemon.rs, commit f4a20ad; MIT, see
+// LICENSES/MIT-phonewave.txt), and to_68 below is dmail's function.
 
-//! For now one command, `probe`: it finds the modem's location service and
-//! reads its state, without changing anything. The daemon comes later.
+//! Commands for bringing the modem's GNSS engine up, before the daemon:
+//! `probe` reads its state, `test-session` runs one session and prints how
+//! it goes (never a position), `lock` locks the engine.
 
+use std::io::Write;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use qlocationd::location;
-use qlocationd::qmi::{Client, service};
-use qlocationd::qrtr;
+use async_io::Timer;
+use futures_lite::future;
+
+use qlocationd::location::{self, Report, Satellite};
+use qlocationd::qmi::{Client, Message, service};
+use qlocationd::qrtr::{self, Addr};
 
 const USAGE: &str = "usage: qlocationd probe
+       qlocationd test-session [MINUTES]
+       qlocationd lock
 
-probe  find the modem's location service (QMI service 16) and read the
-       engine lock, the operation mode and the predicted-orbit (XTRA) data
-       the engine holds. Read-only: it changes nothing on the modem.";
+probe         find the modem's location service (QMI service 16) and read
+              the engine lock, the operation mode and the predicted-orbit
+              (XTRA) data the engine holds. Read-only.
+test-session  unlock the engine, give it the time, run one session for up
+              to MINUTES (default 10; Ctrl+C ends it sooner), print what
+              the engine reports without any position, then stop the
+              session and lock the engine again.
+lock          lock the engine (if a test session was cut off).";
+
+/// dmail's session id.
+const SESSION: u8 = 1;
+/// How often the test session prints a summary line.
+const EVERY: Duration = Duration::from_secs(15);
+
+/// Set by SIGINT, SIGTERM or SIGHUP, so the session ends cleanly and the
+/// engine is locked again, also when the SSH connection drops.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Prints a line, ignoring a closed terminal, so a dropped SSH connection
+/// cannot stop the program before it locks the engine.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
         ["probe"] => async_io::block_on(probe()),
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
+        ["test-session"] => async_io::block_on(test_session(10)),
+        ["test-session", m] => match m.parse::<u64>() {
+            Ok(m) if (1..=60).contains(&m) => async_io::block_on(test_session(m)),
+            _ => usage(),
+        },
+        ["lock"] => async_io::block_on(lock()),
+        _ => usage(),
+    }
+}
+
+fn usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
+/// The location service's address, printed; None (also printed) if the
+/// modem lists none.
+async fn find_loc() -> Option<Addr> {
+    match qrtr::find(service::LOC).await {
+        Ok(Some(svc)) => {
+            say!(
+                "location service: version {}, instance {}, node {}, port {}",
+                svc.version,
+                svc.instance,
+                svc.addr.node,
+                svc.addr.port
+            );
+            Some(svc.addr)
+        }
+        Ok(None) => {
+            say!("location service: not listed (the modem offers no QMI service 16 now)");
+            None
+        }
+        Err(e) => {
+            say!("location service: QRTR lookup failed: {e}");
+            None
         }
     }
 }
 
-async fn probe() -> ExitCode {
-    let svc = match qrtr::find(service::LOC).await {
-        Ok(Some(svc)) => svc,
-        Ok(None) => {
-            println!("location service: not listed (the modem offers no QMI service 16 now)");
-            return ExitCode::FAILURE;
-        }
-        Err(e) => {
-            println!("location service: QRTR lookup failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    println!(
-        "location service: version {}, instance {}, node {}, port {}",
-        svc.version, svc.instance, svc.addr.node, svc.addr.port
-    );
+fn client(addr: Addr) -> Option<Client> {
+    Client::new(addr).map_err(|e| say!("QMI client: {e}")).ok()
+}
 
-    let loc = match Client::new(svc.addr) {
-        Ok(loc) => loc,
-        Err(e) => {
-            println!("QMI client: {e}");
-            return ExitCode::FAILURE;
-        }
+async fn probe() -> ExitCode {
+    let Some(addr) = find_loc().await else {
+        return ExitCode::FAILURE;
+    };
+    let Some(loc) = client(addr) else {
+        return ExitCode::FAILURE;
     };
     let mut ok = true;
 
     match location::engine_lock(&loc).await {
-        Ok(lock) => println!("engine lock: {} ({lock})", location::lock_name(lock)),
+        Ok(lock) => say!("engine lock: {} ({lock})", location::lock_name(lock)),
         Err(e) => {
-            println!("engine lock: {e}");
+            say!("engine lock: {e}");
             ok = false;
         }
     }
     match location::operation_mode(&loc).await {
-        Ok(mode) => println!("operation mode: {} ({mode})", location::mode_name(mode)),
+        Ok(mode) => say!("operation mode: {} ({mode})", location::mode_name(mode)),
         Err(e) => {
-            println!("operation mode: {e}");
+            say!("operation mode: {e}");
             ok = false;
         }
     }
     match location::xtra_validity(&loc).await {
-        Ok(None) => println!("predicted orbits (XTRA): none"),
+        Ok(None) => say!("predicted orbits (XTRA): none"),
         Ok(Some((start, hours))) => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let ago = now.saturating_sub(start) / 3600;
-            println!("predicted orbits (XTRA): {hours} h, starting {ago} h ago");
+            let ago = unix_now().saturating_sub(start) / 3600;
+            say!("predicted orbits (XTRA): {hours} h, starting {ago} h ago");
         }
         Err(e) => {
-            println!("predicted orbits (XTRA): {e}");
+            say!("predicted orbits (XTRA): {e}");
             ok = false;
         }
     }
@@ -98,5 +145,329 @@ async fn probe() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+async fn lock() -> ExitCode {
+    let Some(addr) = find_loc().await else {
+        return ExitCode::FAILURE;
+    };
+    let Some(ctl) = client(addr) else {
+        return ExitCode::FAILURE;
+    };
+    if lock_engine(&ctl).await {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Locks the engine and reads the lock back. Whether it is locked.
+async fn lock_engine(ctl: &Client) -> bool {
+    if let Err(e) = location::set_engine_lock(ctl, location::LOCK_ALL).await {
+        say!("locking the engine: {e} (run: qlocationd lock)");
+        return false;
+    }
+    match location::engine_lock(ctl).await {
+        Ok(lock) => {
+            say!("engine lock now: {} ({lock})", location::lock_name(lock));
+            lock == location::LOCK_ALL
+        }
+        Err(e) => {
+            say!("reading the engine lock back: {e}");
+            false
+        }
+    }
+}
+
+async fn test_session(minutes: u64) -> ExitCode {
+    catch_signals();
+    let Some(addr) = find_loc().await else {
+        return ExitCode::FAILURE;
+    };
+    let Some(ctl) = client(addr) else {
+        return ExitCode::FAILURE;
+    };
+    match location::engine_lock(&ctl).await {
+        Ok(lock) => say!("engine lock before: {} ({lock})", location::lock_name(lock)),
+        Err(e) => {
+            say!("engine lock: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(e) = location::set_engine_lock(&ctl, location::LOCK_NONE).await {
+        say!("unlocking the engine: {e}");
+        lock_engine(&ctl).await;
+        return ExitCode::FAILURE;
+    }
+    say!("engine unlocked");
+
+    let ran = run_session(addr, &ctl, minutes).await;
+    let locked = lock_engine(&ctl).await;
+    if ran && locked {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// What the session has seen so far, for the summary lines.
+#[derive(Default)]
+struct Seen {
+    status: Option<u32>,
+    satellites: Vec<Satellite>,
+    first_fix: Option<Duration>,
+    last: Option<Report>,
+    best_accuracy: Option<f64>,
+    most_used: u32,
+    reports: u32,
+}
+
+/// Registers, gives the time, starts the session, prints until the time is
+/// up or a signal comes, and stops it. Whether it started.
+async fn run_session(addr: Addr, ctl: &Client, minutes: u64) -> bool {
+    let Some(session) = client(addr) else {
+        return false;
+    };
+    if let Err(e) = location::register(&session).await {
+        say!("registering for reports: {e}");
+        return false;
+    }
+    say!("registered for reports (client type 3)");
+    give_time(ctl, "").await;
+    if let Err(e) = location::start(&session, SESSION).await {
+        say!("starting the session: {e}");
+        return false;
+    }
+    say!("session started: up to {minutes} min, a summary every 15 s; Ctrl+C ends it sooner");
+
+    let started = Instant::now();
+    let end = started + Duration::from_secs(minutes * 60);
+    let mut next_line = started + EVERY;
+    let mut seen = Seen::default();
+    loop {
+        if STOP.load(Ordering::Relaxed) {
+            say!("stopping early (signal)");
+            break;
+        }
+        let now = Instant::now();
+        if now >= end {
+            break;
+        }
+        if now >= next_line {
+            summary(&seen, now - started);
+            next_line += EVERY;
+        }
+        let tick = async {
+            Timer::after(Duration::from_secs(1)).await;
+            None
+        };
+        let msg = future::or(async { Some(session.indication().await) }, tick).await;
+        match msg {
+            None => {}
+            Some(Err(e)) => {
+                say!("QMI socket: {e}");
+                break;
+            }
+            Some(Ok(msg)) => on_message(ctl, &msg, &mut seen, started.elapsed()).await,
+        }
+    }
+    summary(&seen, started.elapsed());
+
+    if let Err(e) = location::stop(&session, SESSION).await {
+        say!("stopping the session: {e}");
+    } else {
+        say!("session stopped");
+    }
+    // Closing the client ends whatever the stop left.
+    drop(session);
+
+    match seen.first_fix {
+        Some(t) => say!(
+            "result: first fix after {} s; best accuracy {}; most satellites used {}",
+            t.as_secs(),
+            seen.best_accuracy
+                .map_or("?".into(), |a| format!("±{a:.0} m")),
+            seen.most_used
+        ),
+        None => say!("result: no fix in {} s", started.elapsed().as_secs()),
+    }
+    true
+}
+
+async fn on_message(ctl: &Client, msg: &Message, seen: &mut Seen, t: Duration) {
+    match msg.id {
+        location::POSITION_REPORT => {
+            let Some(r) = location::parse_report(msg) else {
+                return;
+            };
+            seen.reports += 1;
+            if seen.status != Some(r.status) {
+                say!(
+                    "{:>4} s  status: {} ({})",
+                    t.as_secs(),
+                    location::status_name(r.status),
+                    r.status
+                );
+                seen.status = Some(r.status);
+            }
+            if r.is_fix() {
+                let accuracy = accuracy_68(&r);
+                if seen.first_fix.is_none() {
+                    seen.first_fix = Some(t);
+                    say!(
+                        "{:>4} s  first fix: accuracy {}, {} satellites used",
+                        t.as_secs(),
+                        accuracy.map_or("?".into(), |a| format!("±{a:.0} m")),
+                        r.used
+                    );
+                }
+                if let Some(a) = accuracy {
+                    seen.best_accuracy = Some(seen.best_accuracy.map_or(a, |b| b.min(a)));
+                }
+                seen.most_used = seen.most_used.max(r.used);
+            }
+            seen.last = Some(r);
+        }
+        location::SATELLITES => {
+            if let Some(list) = location::parse_satellites(msg) {
+                seen.satellites = list;
+            }
+        }
+        location::INJECT_TIME_WANTED => give_time(ctl, "the engine asks for the time: ").await,
+        location::XTRA_WANTED => say!(
+            "{:>4} s  the engine asks for predicted orbits (XTRA): none given in this test",
+            t.as_secs()
+        ),
+        location::ENGINE_STATE | location::FIX_SESSION_STATE => {
+            let what = if msg.id == location::ENGINE_STATE {
+                "engine state"
+            } else {
+                "fix session state"
+            };
+            let value = msg
+                .tlv(0x01)
+                .and_then(|v| v.get(..4))
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+            match value {
+                Some(v) => say!("{:>4} s  {what}: {v}", t.as_secs()),
+                None => say!("{:>4} s  {what}: (no value)", t.as_secs()),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One summary line: never a position.
+fn summary(seen: &Seen, t: Duration) {
+    let mut by_system: Vec<(&str, u32)> = Vec::new();
+    let mut heard: Vec<(u32, u16)> = Vec::new();
+    for s in seen.satellites.iter().filter(|s| s.tracked) {
+        if heard.contains(&(s.system, s.id)) {
+            continue;
+        }
+        heard.push((s.system, s.id));
+        let name = location::system_name(s.system).unwrap_or("other");
+        match by_system.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, c)) => *c += 1,
+            None => by_system.push((name, 1)),
+        }
+    }
+    let systems = by_system
+        .iter()
+        .map(|(n, c)| format!("{n} {c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let best_cn0 = seen
+        .satellites
+        .iter()
+        .filter_map(|s| s.cn0)
+        .fold(None, |b: Option<f32>, v| Some(b.map_or(v, |b| b.max(v))));
+    let (status, used, accuracy) = match &seen.last {
+        Some(r) => (
+            location::status_name(r.status),
+            r.used,
+            accuracy_68(r).map_or("-".into(), |a| format!("±{a:.0} m")),
+        ),
+        None => ("no report yet", 0, "-".into()),
+    };
+    say!(
+        "{:>4} s  {status}; heard {} ({}); best C/N0 {}; used {used}; accuracy {accuracy}; reports {}",
+        t.as_secs(),
+        location::tracked(&seen.satellites),
+        if systems.is_empty() {
+            "none".into()
+        } else {
+            systems
+        },
+        best_cn0.map_or("-".into(), |v| format!("{v:.0} dB-Hz")),
+        seen.reports
+    );
+}
+
+/// Horizontal accuracy as the radius of 68 %, as GeoClue uses it.
+fn accuracy_68(r: &Report) -> Option<f64> {
+    r.accuracy.map(|a| f64::from(a) * to_68(r.confidence))
+}
+
+/// dmail's to_68: what turns a horizontal radius of `confidence` percent
+/// into the radius of 68 %, for a circular normal error.
+fn to_68(confidence: Option<u8>) -> f64 {
+    confidence.map_or(1.0, |c| {
+        let c = f64::from(c) / 100.0;
+        ((1.0f64 - 0.68).ln() / (1.0 - c).ln()).sqrt()
+    })
+}
+
+async fn give_time(ctl: &Client, why: &str) {
+    match location::inject_time(ctl).await {
+        Ok(true) => say!("{why}gave the engine the time"),
+        Ok(false) => say!("{why}the clock is not synchronised: no time given"),
+        Err(e) => say!("{why}giving the time: {e}"),
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn catch_signals() {
+    // SAFETY: the handler only stores to an atomic, which is
+    // async-signal-safe; sa is fully initialised before use.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accuracy_is_scaled_to_68_percent() {
+        let r = Report {
+            accuracy: Some(100.0),
+            confidence: Some(39),
+            ..Report::default()
+        };
+        assert!((accuracy_68(&r).unwrap() - 151.8).abs() < 0.1);
+        let r = Report {
+            accuracy: Some(100.0),
+            confidence: None,
+            ..Report::default()
+        };
+        assert_eq!(accuracy_68(&r), Some(100.0));
     }
 }

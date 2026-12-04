@@ -66,7 +66,8 @@ the modem's GNSS engine up and check it:
   serves positions as NMEA (GGA, RMC) on /run/gnss-bridged/nmea.sock (group
   geoclue, mode 0660), counts each connection as a reader, runs the engine
   only while there is one (unlocked, registered, given the time, session
-  started; stopped and locked again when the last reader goes), and gives
+  started; stopped and locked again 10 s after the last reader goes, unless
+  a reader comes back in that time), and gives
   it XTRA when it asks: the kept /var/lib/gnss-bridged/xtra.bin if under a
   day old, else a fresh download. GeoClue connects to the socket only while
   its NMEA source is in use. Settings come from /etc/gnss-bridged.conf

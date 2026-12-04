@@ -38,6 +38,11 @@ pub const STATE_DIR: &str = "/var/lib/gnss-bridged";
 const SESSION: u8 = 1;
 /// After a failed XTRA download, the next try waits this long.
 const XTRA_RETRY: Duration = Duration::from_secs(3600);
+/// The engine keeps running this long after the last reader leaves, so a
+/// reader that stops and starts again at once (Android in Droidloom did,
+/// 4 December 2026) does not restart it; as titan2-gnss does (Störm, answer
+/// 525).
+const GRACE: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: &str = "30";
 const MAX_SIZE: &str = "1048576";
 
@@ -84,6 +89,8 @@ struct Daemon {
     session: Option<Session>,
     xtra_busy: bool,
     xtra_failed: Option<Instant>,
+    /// When the engine stops, the last reader having left.
+    stop_at: Option<Instant>,
 }
 
 pub fn run(settings: Settings) -> ExitCode {
@@ -117,6 +124,7 @@ async fn main_loop(settings: Settings, ex: Rc<LocalExecutor<'static>>) -> ExitCo
         session: None,
         xtra_busy: false,
         xtra_failed: None,
+        stop_at: None,
     };
 
     if d.settings.geoclue {
@@ -185,6 +193,12 @@ async fn main_loop(settings: Settings, ex: Rc<LocalExecutor<'static>>) -> ExitCo
         let ev = future::or(async { rx.recv().await.ok() }, tick).await;
         if let Some(ev) = ev {
             d.on_event(ev).await;
+        }
+        if d.stop_at.is_some_and(|at| Instant::now() >= at) {
+            d.stop_at = None;
+            if d.readers.is_empty() {
+                d.stop_engine().await;
+            }
         }
     }
     d.stop_engine().await;
@@ -267,6 +281,7 @@ impl Daemon {
                     "reader {id} came (GeoClue's NMEA source); {} now",
                     self.readers.len()
                 ));
+                self.keep_running();
                 if self.session.is_none() {
                     let _ = self.start_engine().await;
                 }
@@ -282,6 +297,7 @@ impl Daemon {
                         self.readers.len()
                     ));
                 }
+                self.keep_running();
                 let mut answer = Ok(());
                 if self.session.is_none()
                     && let Err(e) = self.start_engine().await
@@ -326,7 +342,8 @@ impl Daemon {
         }
     }
 
-    /// A reader left: the engine stops with the last one.
+    /// A reader left: the engine stops GRACE after the last one, unless a
+    /// reader comes in the meantime.
     async fn reader_went(&mut self, reader: Reader) {
         if !self.readers.remove(&reader) {
             return;
@@ -336,8 +353,19 @@ impl Daemon {
             Reader::Bus(name) => format!("bus client {name}"),
         };
         log(format!("{who} went; {} left", self.readers.len()));
-        if self.readers.is_empty() {
-            self.stop_engine().await;
+        if self.readers.is_empty() && self.session.is_some() {
+            log(format!(
+                "the engine stops in {} s unless a reader comes",
+                GRACE.as_secs()
+            ));
+            self.stop_at = Some(Instant::now() + GRACE);
+        }
+    }
+
+    /// A reader came: a pending stop is called off.
+    fn keep_running(&mut self) {
+        if self.stop_at.take().is_some() && self.session.is_some() {
+            log("a reader came in time: the engine keeps running");
         }
     }
 

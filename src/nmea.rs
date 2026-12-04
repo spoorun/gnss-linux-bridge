@@ -4,7 +4,7 @@
 // Copyright (c) 2026 Phonewave contributors. MIT License, kept in
 // LICENSES/MIT-phonewave.txt.
 //
-// Changed for qlocationd by Störm (spoorun) assisted by Claude, 4 December
+// Changed for gnss-bridged by Störm (spoorun) assisted by Claude, 4 December
 // 2026 (these changes GPL-3.0-or-later): the socket path is a parameter
 // instead of dmail's /run/dmail/nmea.sock; readers are reported to the
 // caller as they come and go (ReaderEvent) instead of as dmail's bus
@@ -46,7 +46,7 @@ const BACKLOG: usize = 16;
 const KNOTS_PER_MPS: f64 = 1.943_844;
 
 fn log(what: impl std::fmt::Display) {
-    eprintln!("qlocationd: NMEA: {what}");
+    eprintln!("gnss-bridged: NMEA: {what}");
 }
 
 /// The readers connected now; the core hands each fix to all of them.

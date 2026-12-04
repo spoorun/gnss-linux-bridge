@@ -1,15 +1,15 @@
 [package]
-name = "qlocationd"
+name = "gnss-bridged"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Location daemon for Qualcomm phones: the modem's GNSS engine over QRTR"
+description = "Bridges a GNSS engine to GeoClue (NMEA) and Droidloom (org.dmail.Location1); first backend: Qualcomm modems over QRTR"
 license = "GPL-3.0-or-later AND MIT"
-repository = "https://github.com/spoorun/qlocationd-linux"
+repository = "https://github.com/spoorun/gnss-linux-bridge"
 authors = ["Störm (spoorun) assisted by Claude"]
 
 # The same libraries, at the same versions, as phonewave's dmail, from which
-# src/qrtr.rs, src/qmi.rs and src/location.rs come.
+# src/qrtr.rs, src/qmi.rs, src/location.rs and src/bus.rs come.
 [dependencies]
 async-channel = "2.5"
 async-executor = "1"

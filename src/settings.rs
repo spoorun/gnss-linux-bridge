@@ -1,8 +1,8 @@
-// qlocationd: location daemon for Qualcomm phones.
+// gnss-bridged: bridges a GNSS engine to GeoClue and Droidloom (gnss-linux-bridge).
 // Copyright (C) 2026 Störm (spoorun) assisted by Claude.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The settings file, /etc/qlocationd.conf: the same key file layout as
+//! The settings file, /etc/gnss-bridged.conf: the same key file layout as
 //! GeoClue's geoclue.conf ([section], key=value, # comments; lists separated
 //! by ;). A missing file or key means the default. A settings page is to
 //! write this file later (the Location KCM). Some switches do nothing yet;
@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const PATH: &str = "/etc/qlocationd.conf";
+pub const PATH: &str = "/etc/gnss-bridged.conf";
 
 /// Qualcomm's XTRA servers, as dmail fetches them (src/xtra.rs).
 pub const XTRA_SERVERS: [&str; 3] = [
@@ -22,7 +22,7 @@ pub const XTRA_SERVERS: [&str; 3] = [
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// [daemon] autostart: whether the service starts at boot (stage 6:
-    /// `qlocationd should-start` answers it).
+    /// `gnss-bridged should-start` answers it).
     pub autostart: bool,
     /// [gnss] enable: the GNSS engine at all.
     pub gnss: bool,
@@ -54,7 +54,7 @@ impl Default for Settings {
             xtra: true,
             xtra_servers: XTRA_SERVERS.iter().map(|s| s.to_string()).collect(),
             geoclue: true,
-            socket: "/run/qlocationd/nmea.sock".into(),
+            socket: "/run/gnss-bridged/nmea.sock".into(),
             droidloom: true,
             start_position: false,
             start_position_server: "https://api.beacondb.net/v1/geolocate".into(),
@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn shipped_file_is_the_defaults() {
-        let (s, w) = parse(include_str!("../packaging/qlocationd.conf"));
+        let (s, w) = parse(include_str!("../packaging/gnss-bridged.conf"));
         assert_eq!(w, Vec::<String>::new());
         assert_eq!(s, Settings::default());
     }

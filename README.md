@@ -1,31 +1,38 @@
-# qlocationd-linux
+# gnss-linux-bridge
 
-A location daemon for Linux on Qualcomm phones. It talks to the modem's
-GNSS (satellite positioning) engine through Qualcomm's location service
-over QRTR, and passes the positions on:
+`gnss-bridged`, a daemon that bridges a device's GNSS (satellite
+positioning) engine to Linux. It passes the engine's positions on:
 
 - to GeoClue, as NMEA sentences on a local socket (GeoClue's network-nmea
   source), so ordinary Linux apps get satellite positions;
 - to Droidloom's Android apps, through the `org.dmail.Location1` D-Bus
   interface on the system bus.
 
+It complements GeoClue rather than replacing it, and is meant for Linux
+devices in general, with a backend for each kind of hardware. The first and
+so far only backend is Qualcomm's: it talks to the modem's GNSS engine
+through Qualcomm's location service over QRTR. Others (MediaTek, kernel
+/dev/gnss devices) may follow.
+
+Formerly qlocationd-linux (program qlocationd); renamed 4 December 2026.
+
 Independent project; not made or endorsed by Qualcomm.
 
 ## Status
 
-Started 4 December 2026. The daemon, `qlocationd run`, works with GeoClue
+Started 4 December 2026. The daemon, `gnss-bridged run`, works with GeoClue
 on the Xperia 1 VI (first test, 4 December 2026, outdoors: GeoClue
 connected when asked for an exact location, the engine got XTRA and a first
 fix after 22 s, and stopped when GeoClue left). Three more commands bring
 the modem's GNSS engine up and check it:
 
-- `qlocationd probe` finds the modem's location service (QMI service 16)
+- `gnss-bridged probe` finds the modem's location service (QMI service 16)
   and reads the engine lock (every field), the operation mode and the
   predicted-orbit (XTRA) data the engine holds. It changes nothing on the modem. First run
   on the Xperia 1 VI, 4 December 2026: service version 2 on node 0; engine
   lock "all"; operation mode "standalone"; XTRA data 72 h long, starting
   525 h earlier (long expired).
-- `qlocationd test-session [--client-type 1|3] [--xtra DIR] [MINUTES]` unlocks the
+- `gnss-bridged test-session [--client-type 1|3] [--xtra DIR] [MINUTES]` unlocks the
   engine, registers for reports as client type 1 (application framework, as
   Qualcomm's own HAL does; the default since 4 December 2026, the only type
   this modem accepts; or 3, privileged) with the client string "HAL", gives the engine the time if the clock is synchronised, runs one
@@ -54,27 +61,27 @@ the modem's GNSS engine up and check it:
   satellites heard (GPS, GLONASS, BeiDou, Galileo, SBAS) and 26 used. A
   window and no XTRA, against open air with XTRA: two changes at once, so
   the run does not show which mattered more.
-- `qlocationd lock` locks the engine, should a test session be cut off.
-- `qlocationd run` is the daemon (needs root for its socket for now): it
-  serves positions as NMEA (GGA, RMC) on /run/qlocationd/nmea.sock (group
+- `gnss-bridged lock` locks the engine, should a test session be cut off.
+- `gnss-bridged run` is the daemon (needs root for its socket for now): it
+  serves positions as NMEA (GGA, RMC) on /run/gnss-bridged/nmea.sock (group
   geoclue, mode 0660), counts each connection as a reader, runs the engine
   only while there is one (unlocked, registered, given the time, session
   started; stopped and locked again when the last reader goes), and gives
-  it XTRA when it asks: the kept /var/lib/qlocationd/xtra.bin if under a
+  it XTRA when it asks: the kept /var/lib/gnss-bridged/xtra.bin if under a
   day old, else a fresh download. GeoClue connects to the socket only while
-  its NMEA source is in use. Settings come from /etc/qlocationd.conf
-  (packaging/qlocationd.conf lists every setting with its default);
-  packaging/geoclue/91-qlocationd.conf points GeoClue at the socket. It
+  its NMEA source is in use. Settings come from /etc/gnss-bridged.conf
+  (packaging/gnss-bridged.conf lists every setting with its default);
+  packaging/geoclue/50-gnss-bridged.conf points GeoClue at the socket. It
   also takes the name `org.dmail` on the system bus and serves dmail's
   `org.dmail.Location1` there, for Droidloom: each bus name that calls
   Start counts as a reader until it calls Stop or leaves the bus; the
   properties carry the state, the fix, its accuracies and the satellite
-  list, as dmail's do. packaging/dbus/qlocationd.conf (dmail's policy) lets
-  root own the name and group `dmail` call it; packaging/qlocationd.sysusers
+  list, as dmail's do. packaging/dbus/gnss-bridged.conf (dmail's policy) lets
+  root own the name and group `dmail` call it; packaging/gnss-bridged.sysusers
   makes the group. Checked on a private bus with busctl, 4 December 2026;
   not yet on the phone.
-- `qlocationd should-start` answers the settings' autostart (for the
-  service, later).
+- `gnss-bridged should-start` answers the settings' autostart; the service
+  (packaging/gnss-bridged.service) asks it before starting.
 
 First target: Sony Xperia 1 VI (pdx245, Snapdragon 8 Gen 3, SM8650)
 running Arch Linux ARM, as part of
@@ -86,7 +93,7 @@ Rust 1.88 or later:
 
     cargo build --release
 
-The program is then `target/release/qlocationd`.
+The program is then `target/release/gnss-bridged`.
 
 ## Origin and licence
 
@@ -96,8 +103,8 @@ The location code will be built on phonewave's dmail
 keeps that notice and says so. So far src/qrtr.rs, src/qmi.rs,
 src/location.rs and src/xtra.rs are dmail's files, copied unchanged from phonewave commit
 f4a20ad with a header saying so; src/nmea.rs and src/bus.rs are dmail's
-with the changes their headers state; packaging/dbus/qlocationd.conf and
-packaging/qlocationd.sysusers are dmail's policy and group line. dmail's
+with the changes their headers state; packaging/dbus/gnss-bridged.conf and
+packaging/gnss-bridged.sysusers are dmail's policy and group line. dmail's
 licence text is in LICENSES/MIT-phonewave.txt.
 
 This project as a whole is licensed under the GNU General Public License,
@@ -124,15 +131,17 @@ LICENSE.
    a private bus; not yet tested with Droidloom.
 6. A warning at start if ModemManager lists GPS on the modem, since
    ModemManager and this daemon must not both drive the engine.
-7. systemd service, system user, D-Bus policy, Arch Linux package. D-Bus
-   policy and group written; the rest to come.
+7. systemd service, system user, D-Bus policy, Arch Linux package. Service
+   (packaging/gnss-bridged.service, running as root for now), D-Bus policy
+   and group written; the Arch recipe is in xperia1vi-linux-port,
+   packages/arch/gnss-bridged. Not yet installed.
 8. Later: a rough starting position for the engine from beaconDB.
 9. Later: optional sharing of positions with other devices on chosen local
    networks (NMEA over TCP, announced through Avahi), off by default and
    switched on from a settings page. NMEA over TCP has no password or
    encryption, so anyone on that network could read the position.
 10. A settings page in the Location KCM Störm proposes for Plasma, writing
-    /etc/qlocationd.conf: switches for the GNSS engine, XTRA (and its
+    /etc/gnss-bridged.conf: switches for the GNSS engine, XTRA (and its
     servers), the GeoClue feed, the Droidloom feed, the starting position
     from beaconDB (cell towers, Wi-Fi) and starting at boot. The file has
     them all now; some do nothing yet.

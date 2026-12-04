@@ -1,4 +1,4 @@
-// qlocationd: location daemon for Qualcomm phones.
+// gnss-bridged: bridges a GNSS engine to GeoClue and Droidloom (gnss-linux-bridge).
 // Copyright (C) 2026 Störm (spoorun) assisted by Claude.
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
@@ -7,7 +7,7 @@
 // fetch_xtra follows dmail's xtra::download with the servers from the
 // settings.
 
-//! `qlocationd run`: the engine runs while anyone reads positions. Readers
+//! `gnss-bridged run`: the engine runs while anyone reads positions. Readers
 //! are GeoClue's NMEA source on the socket, and callers of Location1's
 //! Start on the system bus (Droidloom). No position is ever logged.
 
@@ -33,7 +33,7 @@ use crate::settings::Settings;
 use crate::xtra;
 
 /// Where the XTRA file is kept.
-pub const STATE_DIR: &str = "/var/lib/qlocationd";
+pub const STATE_DIR: &str = "/var/lib/gnss-bridged";
 /// dmail's session id.
 const SESSION: u8 = 1;
 /// After a failed XTRA download, the next try waits this long.
@@ -44,7 +44,7 @@ const MAX_SIZE: &str = "1048576";
 static STOP: AtomicBool = AtomicBool::new(false);
 
 fn log(what: impl std::fmt::Display) {
-    eprintln!("qlocationd: {what}");
+    eprintln!("gnss-bridged: {what}");
 }
 
 enum Event {

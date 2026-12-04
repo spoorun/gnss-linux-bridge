@@ -1,4 +1,4 @@
-// qlocationd: location daemon for Qualcomm phones.
+// gnss-bridged: bridges a GNSS engine to GeoClue and Droidloom (gnss-linux-bridge).
 // Copyright (C) 2026 Störm (spoorun) assisted by Claude.
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
@@ -24,19 +24,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_io::Timer;
 use futures_lite::future;
 
-use qlocationd::daemon;
-use qlocationd::loc_extra;
-use qlocationd::location::{self, Report, Satellite};
-use qlocationd::qmi::{Client, Message, service};
-use qlocationd::qrtr::{self, Addr};
-use qlocationd::settings;
-use qlocationd::xtra;
+use gnss_bridged::daemon;
+use gnss_bridged::loc_extra;
+use gnss_bridged::location::{self, Report, Satellite};
+use gnss_bridged::qmi::{Client, Message, service};
+use gnss_bridged::qrtr::{self, Addr};
+use gnss_bridged::settings;
+use gnss_bridged::xtra;
 
-const USAGE: &str = "usage: qlocationd run [--settings FILE]
-       qlocationd should-start [--settings FILE]
-       qlocationd probe
-       qlocationd test-session [--client-type 1|3] [--xtra DIR] [MINUTES]
-       qlocationd lock
+const USAGE: &str = "usage: gnss-bridged run [--settings FILE]
+       gnss-bridged should-start [--settings FILE]
+       gnss-bridged probe
+       gnss-bridged test-session [--client-type 1|3] [--xtra DIR] [MINUTES]
+       gnss-bridged lock
 
 probe         find the modem's location service (QMI service 16) and read
               the engine lock (every field), the operation mode and the
@@ -53,10 +53,11 @@ test-session  unlock the engine, register for reports as the given client
               (path1-3.xtracloud.net, as dmail) and kept there.
 lock          lock the engine (if a test session was cut off).
 run           the daemon: serve positions as NMEA on the socket GeoClue
-              reads (/run/qlocationd/nmea.sock), run the engine while
-              anyone reads, give it XTRA when it asks. Settings from
-              /etc/qlocationd.conf (or FILE); defaults if there is none.
-              Needs root for the socket.
+              reads (/run/gnss-bridged/nmea.sock) and Location1 at
+              org.dmail on the system bus (Droidloom), run the engine
+              while anyone reads, give it XTRA when it asks. Settings from
+              /etc/gnss-bridged.conf (or FILE); defaults if there is none.
+              Needs root for the socket and the bus name.
 should-start  exit 0 if the settings say to start at boot, else 1.";
 
 /// dmail's session id.
@@ -140,7 +141,7 @@ fn session_args(mut rest: &[&str]) -> Option<SessionArgs> {
 fn load_settings(file: &str) -> settings::Settings {
     let (s, warnings) = settings::load(std::path::Path::new(file));
     for w in warnings {
-        eprintln!("qlocationd: {file}: {w}");
+        eprintln!("gnss-bridged: {file}: {w}");
     }
     s
 }
@@ -266,7 +267,7 @@ async fn print_lock(ctl: &Client, label: &str) -> bool {
 /// Whether the last reading says locked.
 async fn lock_engine(ctl: &Client) -> bool {
     if let Err(e) = location::set_engine_lock(ctl, location::LOCK_ALL).await {
-        say!("locking the engine: {e} (run: qlocationd lock)");
+        say!("locking the engine: {e} (run: gnss-bridged lock)");
         return false;
     }
     say!("lock request answered: success");

@@ -1,0 +1,41 @@
+# gnss-bridged's service. Störm (spoorun) assisted by Claude, 4 December
+# 2026, GPL-3.0-or-later; modelled on phonewave dmail's dmail.service
+# (f4a20ad, MIT). Runs as root for now: the NMEA socket is given to group
+# geoclue, and the bus name org.dmail is root's in the D-Bus policy.
+[Unit]
+Description=GNSS bridge: the GNSS engine to GeoClue and Droidloom
+Documentation=https://github.com/spoorun/gnss-linux-bridge
+After=dbus.service
+# dmail serves Location1 at the same bus name and drives the same engine.
+Conflicts=dmail.service
+
+[Service]
+Type=exec
+# The settings' autostart: with autostart=false the service does not start,
+# also not by hand ("gnss-bridged run" still works directly).
+ExecCondition=/usr/bin/gnss-bridged should-start
+ExecStart=/usr/bin/gnss-bridged run
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+# The XTRA file.
+StateDirectory=gnss-bridged
+StateDirectoryMode=0700
+# The NMEA socket for GeoClue.
+RuntimeDirectory=gnss-bridged
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+# AF_QIPCRTR: the modem. AF_UNIX: the socket and the bus. AF_INET, AF_INET6
+# and AF_NETLINK: curl fetches the engine's predicted orbits (XTRA).
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_QIPCRTR AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

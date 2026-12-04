@@ -1,4 +1,4 @@
-// qlocationd: location daemon for Qualcomm phones.
+// gnss-bridged: bridges a GNSS engine to GeoClue and Droidloom (gnss-linux-bridge).
 // Copyright (C) 2026 Störm (spoorun) assisted by Claude.
 // SPDX-License-Identifier: GPL-3.0-or-later
 

@@ -11,9 +11,10 @@
 // lock_gnss (services/modem/dmail/src/daemon.rs, commit f4a20ad; MIT, see
 // LICENSES/MIT-phonewave.txt), and to_68 below is dmail's function.
 
-//! Commands for bringing the modem's GNSS engine up, before the daemon:
-//! `probe` reads its state, `test-session` runs one session and prints how
-//! it goes (never a position), `lock` locks the engine.
+//! `run` is the daemon. The other commands bring the modem's GNSS engine up
+//! and check it: `probe` reads its state, `test-session` runs one session
+//! and prints how it goes (never a position), `lock` locks the engine;
+//! `should-start` answers the settings' autostart for the service.
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -23,13 +24,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_io::Timer;
 use futures_lite::future;
 
+use qlocationd::daemon;
 use qlocationd::loc_extra;
 use qlocationd::location::{self, Report, Satellite};
 use qlocationd::qmi::{Client, Message, service};
 use qlocationd::qrtr::{self, Addr};
+use qlocationd::settings;
 use qlocationd::xtra;
 
-const USAGE: &str = "usage: qlocationd probe
+const USAGE: &str = "usage: qlocationd run [--settings FILE]
+       qlocationd should-start [--settings FILE]
+       qlocationd probe
        qlocationd test-session [--client-type 1|3] [--xtra DIR] [MINUTES]
        qlocationd lock
 
@@ -46,7 +51,13 @@ test-session  unlock the engine, register for reports as the given client
               given too: the file kept in DIR if under a day old, else one
               downloaded with curl from Qualcomm's servers
               (path1-3.xtracloud.net, as dmail) and kept there.
-lock          lock the engine (if a test session was cut off).";
+lock          lock the engine (if a test session was cut off).
+run           the daemon: serve positions as NMEA on the socket GeoClue
+              reads (/run/qlocationd/nmea.sock), run the engine while
+              anyone reads, give it XTRA when it asks. Settings from
+              /etc/qlocationd.conf (or FILE); defaults if there is none.
+              Needs root for the socket.
+should-start  exit 0 if the settings say to start at boot, else 1.";
 
 /// dmail's session id.
 const SESSION: u8 = 1;
@@ -69,6 +80,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["run"] => run(settings::PATH),
+        ["run", "--settings", file] => run(file),
+        ["should-start"] => should_start(settings::PATH),
+        ["should-start", "--settings", file] => should_start(file),
         ["probe"] => async_io::block_on(probe()),
         ["test-session", rest @ ..] => match session_args(rest) {
             Some(a) => async_io::block_on(test_session(a)),
@@ -120,6 +135,26 @@ fn session_args(mut rest: &[&str]) -> Option<SessionArgs> {
         a.minutes = m;
     }
     Some(a)
+}
+
+fn load_settings(file: &str) -> settings::Settings {
+    let (s, warnings) = settings::load(std::path::Path::new(file));
+    for w in warnings {
+        eprintln!("qlocationd: {file}: {w}");
+    }
+    s
+}
+
+fn run(file: &str) -> ExitCode {
+    daemon::run(load_settings(file))
+}
+
+fn should_start(file: &str) -> ExitCode {
+    if load_settings(file).autostart {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn usage() -> ExitCode {

@@ -12,6 +12,7 @@ authors = ["Störm (spoorun) assisted by Claude"]
 # src/qrtr.rs, src/qmi.rs and src/location.rs come.
 [dependencies]
 async-channel = "2.5"
+async-executor = "1"
 async-io = "2.6"
 futures-lite = "2.6"
 libc = "0.2"

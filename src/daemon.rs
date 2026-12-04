@@ -1,0 +1,531 @@
+// qlocationd: location daemon for Qualcomm phones.
+// Copyright (C) 2026 Störm (spoorun) assisted by Claude.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The engine handling follows phonewave dmail's daemon.rs (start_gnss,
+// stop_gnss, lock_gnss, refresh_xtra; commit f4a20ad, MIT), and
+// fetch_xtra follows dmail's xtra::download with the servers from the
+// settings.
+
+//! `qlocationd run`: the engine runs while anyone reads positions. Readers
+//! are GeoClue's NMEA source on the socket (stage 4); Droidloom's
+//! Location1 comes later. No position is ever logged.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_channel::{Receiver, Sender};
+use async_executor::{LocalExecutor, Task};
+use async_io::Timer;
+use futures_lite::future;
+
+use crate::loc_extra;
+use crate::location;
+use crate::nmea::{self, Feed, ReaderEvent};
+use crate::qmi::{Client, Message, service};
+use crate::qrtr::{self, Addr};
+use crate::settings::Settings;
+use crate::xtra;
+
+/// Where the XTRA file is kept.
+pub const STATE_DIR: &str = "/var/lib/qlocationd";
+/// dmail's session id.
+const SESSION: u8 = 1;
+/// After a failed XTRA download, the next try waits this long.
+const XTRA_RETRY: Duration = Duration::from_secs(3600);
+const DOWNLOAD_TIMEOUT: &str = "30";
+const MAX_SIZE: &str = "1048576";
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn log(what: impl std::fmt::Display) {
+    eprintln!("qlocationd: {what}");
+}
+
+enum Event {
+    Reader(ReaderEvent),
+    Gnss(Message),
+    GnssClosed,
+    Xtra(Result<Vec<u8>, String>),
+}
+
+struct Session {
+    client: Rc<Client>,
+    _forward: Task<()>,
+    first_fix: bool,
+    status: Option<u32>,
+    started: Instant,
+}
+
+struct Daemon {
+    settings: Settings,
+    ex: Rc<LocalExecutor<'static>>,
+    tx: Sender<Event>,
+    feed: Option<Feed>,
+    readers: HashSet<u64>,
+    session: Option<Session>,
+    xtra_busy: bool,
+    xtra_failed: Option<Instant>,
+}
+
+pub fn run(settings: Settings) -> ExitCode {
+    catch_signals();
+    let ex = Rc::new(LocalExecutor::new());
+    let ex2 = ex.clone();
+    async_io::block_on(ex.run(async move { main_loop(settings, ex2).await }))
+}
+
+async fn main_loop(settings: Settings, ex: Rc<LocalExecutor<'static>>) -> ExitCode {
+    describe(&settings);
+    if !settings.gnss {
+        log("GNSS is off in the settings: nothing to do");
+        return ExitCode::SUCCESS;
+    }
+    let addr = match wait_for_loc().await {
+        Ok(Some(addr)) => addr,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(()) => return ExitCode::FAILURE,
+    };
+    lock_if_left_unlocked(addr).await;
+
+    let (tx, rx): (Sender<Event>, Receiver<Event>) = async_channel::unbounded();
+    let mut d = Daemon {
+        settings,
+        ex: ex.clone(),
+        tx: tx.clone(),
+        feed: None,
+        readers: HashSet::new(),
+        session: None,
+        xtra_busy: false,
+        xtra_failed: None,
+    };
+
+    if d.settings.geoclue {
+        let socket = d.settings.socket.clone();
+        if let Some(dir) = socket.parent()
+            && let Err(e) = std::fs::create_dir_all(dir)
+        {
+            log(format!("{}: {e}", dir.display()));
+        }
+        let (rtx, rrx) = async_channel::unbounded::<ReaderEvent>();
+        d.feed = nmea::serve(&ex, &socket, rtx);
+        let tx2 = tx.clone();
+        ex.spawn(async move {
+            while let Ok(e) = rrx.recv().await {
+                if tx2.send(Event::Reader(e)).await.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        if d.feed.is_none() {
+            log("no NMEA socket: GeoClue cannot read positions");
+        }
+    }
+    if d.feed.is_none() {
+        log("nothing can read positions (Droidloom's Location1 is not written yet): stopping");
+        return ExitCode::FAILURE;
+    }
+
+    log("ready; the engine runs while anyone reads positions");
+    loop {
+        if STOP.load(Ordering::Relaxed) {
+            log("stopping (signal)");
+            break;
+        }
+        let tick = async {
+            Timer::after(Duration::from_secs(1)).await;
+            None
+        };
+        let ev = future::or(async { rx.recv().await.ok() }, tick).await;
+        if let Some(ev) = ev {
+            d.on_event(ev).await;
+        }
+    }
+    d.stop_engine().await;
+    if d.settings.geoclue {
+        let _ = std::fs::remove_file(&d.settings.socket);
+    }
+    ExitCode::SUCCESS
+}
+
+fn describe(s: &Settings) {
+    let on = |b: bool| if b { "on" } else { "off" };
+    log(format!(
+        "settings: GNSS {}, client type {}, XTRA {} ({} servers), GeoClue feed {} ({}), \
+         Droidloom feed {} (not written yet), starting position from beaconDB {} (not written yet), \
+         start at boot {} (applies once the service is installed)",
+        on(s.gnss),
+        s.client_type,
+        on(s.xtra),
+        s.xtra_servers.len(),
+        on(s.geoclue),
+        s.socket.display(),
+        on(s.droidloom),
+        on(s.start_position),
+        on(s.autostart)
+    ));
+}
+
+/// The location service's address, waiting for the modem if need be. None
+/// if a signal came first; Err (logged) if QRTR cannot be used.
+async fn wait_for_loc() -> Result<Option<Addr>, ()> {
+    let mut said = false;
+    loop {
+        if STOP.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match qrtr::find(service::LOC).await {
+            Ok(Some(svc)) => {
+                log(format!(
+                    "location service: version {}, node {}, port {}",
+                    svc.version, svc.addr.node, svc.addr.port
+                ));
+                return Ok(Some(svc.addr));
+            }
+            Ok(None) if !said => {
+                log("waiting for the modem's location service");
+                said = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log(format!("QRTR lookup: {e}"));
+                return Err(());
+            }
+        }
+        Timer::after(Duration::from_secs(5)).await;
+    }
+}
+
+/// dmail's lock_gnss with if_needed: an engine left unlocked with nobody
+/// using it is locked.
+async fn lock_if_left_unlocked(addr: Addr) {
+    let Ok(ctl) = Client::new(addr) else {
+        return;
+    };
+    match location::engine_lock(&ctl).await {
+        Ok(location::LOCK_ALL) => {}
+        Ok(_) => match location::set_engine_lock(&ctl, location::LOCK_ALL).await {
+            Ok(()) => log("locked the engine, which was left unlocked"),
+            Err(e) => log(format!("locking the engine: {e}")),
+        },
+        Err(e) => log(format!("reading the engine lock: {e}")),
+    }
+}
+
+impl Daemon {
+    async fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Reader(ReaderEvent::Came(id)) => {
+                self.readers.insert(id);
+                log(format!(
+                    "reader {id} came (GeoClue's NMEA source); {} now",
+                    self.readers.len()
+                ));
+                if self.session.is_none() {
+                    self.start_engine().await;
+                }
+            }
+            Event::Reader(ReaderEvent::Went(id)) => {
+                self.readers.remove(&id);
+                log(format!("reader {id} went; {} left", self.readers.len()));
+                if self.readers.is_empty() {
+                    self.stop_engine().await;
+                }
+            }
+            Event::Gnss(msg) => self.on_gnss(msg).await,
+            Event::GnssClosed => {
+                log("the session's QMI socket closed (modem restart?)");
+                self.session = None;
+            }
+            Event::Xtra(result) => {
+                self.xtra_busy = false;
+                match result {
+                    Ok(data) => {
+                        log(format!("XTRA file downloaded, {} KiB", data.len() / 1024));
+                        if self.session.is_some() {
+                            self.give_orbits(&data).await;
+                        }
+                    }
+                    Err(e) => {
+                        log(format!("XTRA download: {e}"));
+                        self.xtra_failed = Some(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
+    /// dmail's start_gnss: unlock, register, give the time, start.
+    async fn start_engine(&mut self) {
+        let Some(addr) = find_now().await else {
+            return;
+        };
+        let started = async {
+            let ctl = Client::new(addr).map_err(|e| format!("QMI client: {e}"))?;
+            location::set_engine_lock(&ctl, location::LOCK_NONE)
+                .await
+                .map_err(|e| format!("unlocking the engine: {e}"))?;
+            let client = Rc::new(Client::new(addr).map_err(|e| format!("QMI client: {e}"))?);
+            loc_extra::register_as(&client, self.settings.client_type, loc_extra::CLIENT_ID)
+                .await
+                .map_err(|e| format!("registering for reports: {e}"))?;
+            match location::inject_time(&ctl).await {
+                Ok(true) => log("gave the engine the time"),
+                Ok(false) => log("the clock is not synchronised: no time for the engine"),
+                Err(e) => log(format!("giving the time: {e}")),
+            }
+            location::start(&client, SESSION)
+                .await
+                .map_err(|e| format!("starting the session: {e}"))?;
+            Ok::<_, String>(client)
+        };
+        match started.await {
+            Ok(client) => {
+                let forward = forward(&self.ex, client.clone(), self.tx.clone());
+                self.session = Some(Session {
+                    client,
+                    _forward: forward,
+                    first_fix: false,
+                    status: None,
+                    started: Instant::now(),
+                });
+                log("engine on");
+            }
+            Err(e) => {
+                log(e);
+                lock(addr).await;
+            }
+        }
+    }
+
+    /// dmail's stop_gnss: stop the session, close its client, lock.
+    async fn stop_engine(&mut self) {
+        let Some(s) = self.session.take() else {
+            return;
+        };
+        if let Err(e) = location::stop(&s.client, SESSION).await {
+            log(format!("stopping the session: {e}"));
+        }
+        drop(s);
+        if let Some(addr) = find_now().await {
+            lock(addr).await;
+        }
+        log("engine off");
+    }
+
+    async fn on_gnss(&mut self, msg: Message) {
+        match msg.id {
+            location::POSITION_REPORT => {
+                let Some(r) = location::parse_report(&msg) else {
+                    return;
+                };
+                let Some(s) = &mut self.session else {
+                    return;
+                };
+                if s.status != Some(r.status) {
+                    log(format!("engine: {}", location::status_name(r.status)));
+                    s.status = Some(r.status);
+                }
+                if r.is_fix() {
+                    if !s.first_fix {
+                        s.first_fix = true;
+                        log(format!(
+                            "first fix after {} s, {} satellites used",
+                            s.started.elapsed().as_secs(),
+                            r.used
+                        ));
+                    }
+                    if let Some(feed) = &self.feed {
+                        feed.send(&r);
+                    }
+                }
+            }
+            location::INJECT_TIME_WANTED => {
+                if let Some(addr) = find_now().await
+                    && let Ok(ctl) = Client::new(addr)
+                {
+                    match location::inject_time(&ctl).await {
+                        Ok(true) => log("gave the engine the time it asked for"),
+                        Ok(false) => {}
+                        Err(e) => log(format!("giving the time: {e}")),
+                    }
+                }
+            }
+            // Given when the engine asks: right after the start it was
+            // refused on the Xperia 1 VI (QMI error 0x0001, 4 December 2026).
+            location::XTRA_WANTED => self.refresh_xtra().await,
+            _ => {}
+        }
+    }
+
+    async fn refresh_xtra(&mut self) {
+        if !self.settings.xtra {
+            log("the engine asks for XTRA; XTRA is off in the settings");
+            return;
+        }
+        if self.xtra_busy {
+            return;
+        }
+        if self.xtra_failed.is_some_and(|at| at.elapsed() < XTRA_RETRY) {
+            return;
+        }
+        let dir = PathBuf::from(STATE_DIR);
+        if let Some(data) = xtra::fresh(&dir) {
+            log(format!(
+                "the engine asks for XTRA: giving the kept file ({} KiB)",
+                data.len() / 1024
+            ));
+            self.give_orbits(&data).await;
+            return;
+        }
+        log("the engine asks for XTRA: downloading");
+        self.xtra_busy = true;
+        let servers = self.settings.xtra_servers.clone();
+        let tx = self.tx.clone();
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = done_tx.send_blocking(fetch_xtra(&dir, &servers));
+        });
+        self.ex
+            .spawn(async move {
+                if let Ok(result) = done_rx.recv().await {
+                    let _ = tx.send(Event::Xtra(result)).await;
+                }
+            })
+            .detach();
+    }
+
+    async fn give_orbits(&self, data: &[u8]) {
+        let Some(addr) = find_now().await else {
+            return;
+        };
+        let Ok(ctl) = Client::new(addr) else {
+            return;
+        };
+        if let Err(e) = location::inject_xtra(&ctl, data).await {
+            log(format!("giving XTRA: {e}"));
+            return;
+        }
+        match location::xtra_validity(&ctl).await {
+            Ok(Some((start, hours))) => {
+                let ago = unix_now().saturating_sub(start) / 3600;
+                log(format!(
+                    "gave XTRA: it covers {hours} h, starting {ago} h ago"
+                ));
+            }
+            Ok(None) => log("gave XTRA, but the engine reports none"),
+            Err(e) => log(format!("gave XTRA; reading what it covers: {e}")),
+        }
+    }
+}
+
+/// The service's address now, logged if missing.
+async fn find_now() -> Option<Addr> {
+    match qrtr::find(service::LOC).await {
+        Ok(Some(svc)) => Some(svc.addr),
+        Ok(None) => {
+            log("the modem's location service is not listed now");
+            None
+        }
+        Err(e) => {
+            log(format!("QRTR lookup: {e}"));
+            None
+        }
+    }
+}
+
+async fn lock(addr: Addr) {
+    match Client::new(addr) {
+        Ok(ctl) => {
+            if let Err(e) = location::set_engine_lock(&ctl, location::LOCK_ALL).await {
+                log(format!("locking the engine: {e}"));
+            }
+        }
+        Err(e) => log(format!("QMI client: {e}")),
+    }
+}
+
+/// Passes the session's reports on, as dmail's forward_gnss.
+fn forward(ex: &LocalExecutor<'static>, client: Rc<Client>, tx: Sender<Event>) -> Task<()> {
+    ex.spawn(async move {
+        loop {
+            match client.indication().await {
+                Ok(msg) => {
+                    if tx.send(Event::Gnss(msg)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(Event::GnssClosed).await;
+                    return;
+                }
+            }
+        }
+    })
+}
+
+/// Fetches the XTRA file with curl from the first of `servers` that answers
+/// and keeps it in `dir` (dmail's xtra::download, with the servers from the
+/// settings). Blocks: run it off the daemon's thread.
+fn fetch_xtra(dir: &Path, servers: &[String]) -> Result<Vec<u8>, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = xtra::path(dir);
+    let partial = path.with_extension("bin.part");
+    let mut failures = Vec::new();
+    for url in servers {
+        let out = Command::new("curl")
+            .args(["--fail", "--silent", "--show-error", "--location"])
+            .args(["--max-time", DOWNLOAD_TIMEOUT, "--max-filesize", MAX_SIZE])
+            .arg("--output")
+            .arg(&partial)
+            .arg(url)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("curl: {e}"))?;
+        if out.status.success() {
+            let data =
+                std::fs::read(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
+            if data.is_empty() {
+                failures.push(format!("{url}: empty"));
+                continue;
+            }
+            std::fs::rename(&partial, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            return Ok(data);
+        }
+        failures.push(format!(
+            "{url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let _ = std::fs::remove_file(&partial);
+    Err(failures.join("; "))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn catch_signals() {
+    // SAFETY: the handler only stores to an atomic, which is
+    // async-signal-safe; sa is fully initialised before use.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}

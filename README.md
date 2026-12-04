@@ -13,8 +13,9 @@ Independent project; not made or endorsed by Qualcomm.
 
 ## Status
 
-Started 4 December 2026. No daemon yet (to-do list below); three commands
-for bringing the modem's GNSS engine up:
+Started 4 December 2026. The daemon, `qlocationd run`, is written but not
+yet tested on a phone; three more commands bring the modem's GNSS engine up
+and check it:
 
 - `qlocationd probe` finds the modem's location service (QMI service 16)
   and reads the engine lock (every field), the operation mode and the
@@ -52,6 +53,18 @@ for bringing the modem's GNSS engine up:
   window and no XTRA, against open air with XTRA: two changes at once, so
   the run does not show which mattered more.
 - `qlocationd lock` locks the engine, should a test session be cut off.
+- `qlocationd run` is the daemon (needs root for its socket for now): it
+  serves positions as NMEA (GGA, RMC) on /run/qlocationd/nmea.sock (group
+  geoclue, mode 0660), counts each connection as a reader, runs the engine
+  only while there is one (unlocked, registered, given the time, session
+  started; stopped and locked again when the last reader goes), and gives
+  it XTRA when it asks: the kept /var/lib/qlocationd/xtra.bin if under a
+  day old, else a fresh download. GeoClue connects to the socket only while
+  its NMEA source is in use. Settings come from /etc/qlocationd.conf
+  (packaging/qlocationd.conf lists every setting with its default);
+  packaging/geoclue/91-qlocationd.conf points GeoClue at the socket.
+- `qlocationd should-start` answers the settings' autostart (for the
+  service, later).
 
 First target: Sony Xperia 1 VI (pdx245, Snapdragon 8 Gen 3, SM8650)
 running Arch Linux ARM, as part of
@@ -81,16 +94,18 @@ LICENSE.
 
 ## To do
 
-1. Location service client over QRTR (client type 3); the engine runs only
-   while something asks for positions.
-2. Time injection once the system clock is synchronised.
+1. Location service client over QRTR (client type 1 since 4 December 2026,
+   first planned as 3); the engine runs only while something asks for
+   positions. Written; the daemon not yet tested.
+2. Time injection once the system clock is synchronised. Done.
 3. XTRA assistance data from Qualcomm's servers, once a day, with two
    settings on a settings page: the download address, so that a mirror can
    be used instead of Qualcomm's servers (the default), and a switch to turn
    the downloads off. A direct download shows Qualcomm the phone's IP
-   address once a day.
+   address once a day. Downloads and the settings file done; the settings
+   page to come (item 10).
 4. NMEA sentences (GGA, RMC) for GeoClue on a Unix socket; GeoClue's
-   modem GPS source stays off.
+   modem GPS source stays off. Written; not yet tested.
 5. `org.dmail.Location1` on the system bus (name `org.dmail`, path
    `/org/dmail`), open to group `dmail`, for Droidloom.
 6. A warning at start if ModemManager lists GPS on the modem, since
@@ -101,6 +116,11 @@ LICENSE.
    networks (NMEA over TCP, announced through Avahi), off by default and
    switched on from a settings page. NMEA over TCP has no password or
    encryption, so anyone on that network could read the position.
+10. A settings page in the Location KCM Störm proposes for Plasma, writing
+    /etc/qlocationd.conf: switches for the GNSS engine, XTRA (and its
+    servers), the GeoClue feed, the Droidloom feed, the starting position
+    from beaconDB (cell towers, Wi-Fi) and starting at boot. The file has
+    them all now; some do nothing yet.
 
 ## Authors
 

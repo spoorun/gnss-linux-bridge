@@ -19,7 +19,7 @@ Droidloom's Android apps read location only through dmail's interface, so
 on devices without Denial's Phonewave, this daemon acts as a bridge.
 
 It complements GeoClue rather than replacing it, and is meant for Linux
-devices in general. Eventually it will have a backend for each type of GNSS
+devices in general. Eventually it should have a backend for each type of GNSS
 hardware. The first and so far only backend is Qualcomm's: it talks to the
 modem's GNSS engine through Qualcomm's location service over QRTR. Others
 (MediaTek, kernel /dev/gnss devices) may follow.
@@ -43,9 +43,12 @@ Droidloom, Denial, KDE or any other project.
    GLONASS, BeiDou, Galileo, SBAS)~~
 8. [x] ~~Pass location on to Droidloom's Android apps via dmail's D-Bus
    interface~~
-9. [x] ~~Settings file with switches for the GNSS engine, XTRA (and its
-   servers), the GeoClue feed, the Droidloom feed and starting at boot~~
-10. [x] ~~systemd service and Arch Linux package~~
+9. [x] ~~Keep the engine running for 10 s after the last reader leaves
+   (grace period), so apps that stop and start again at once do not restart
+   it~~
+10. [x] ~~Settings file with switches for the GNSS engine, XTRA (and its
+    servers), the GeoClue feed, the Droidloom feed and starting at boot~~
+11. [x] ~~systemd service and Arch Linux package~~
 
 ### Phase 2
 
@@ -64,12 +67,14 @@ Droidloom, Denial, KDE or any other project.
 
 ### Phase 3
 
-1. [ ] Share positions with other devices on chosen local networks: NMEA
-   over TCP, announced through Avahi, so that for example a laptop or a
-   tablet can use the phone's satellite positions. Off by default; NMEA
-   over TCP has no password or encryption, so anyone on that network could
-   read the position.
-2. [ ] Packages for:
+1. [ ] Share positions over a chosen local network as NMEA over TCP (off by
+   default; no password or encryption, so anyone on that network could read
+   the position)
+2. [ ] Announce that share through Avahi (so a laptop or tablet on the
+   network finds it without setting anything up)
+3. [ ] Share positions over the USB cable with one computer (only the
+   connected computer can read them)
+4. [ ] Packages for:
    - Arch/Manjaro (AUR)
    - Alpine/Nura (APK)
    - Debian
@@ -100,48 +105,75 @@ with XTRA.
 5. curl, for the XTRA downloads.
 6. Root (for now).
 
-## Install
+## Build and install
 
-On Arch Linux ARM, with the port's recipe:
+gnss-bridged is written in Rust and is built with Cargo, Rust's build tool:
+Rust 1.88 or later. Both options below build in a hidden folder under
+~/.cache, not in the home folder itself. Installing needs root.
 
-1. Make a build folder and fetch the recipe into it:
+### Option 1: build from Git (any distribution)
 
-       mkdir -p ~/pkg-gnss-bridged && cd ~/pkg-gnss-bridged
+1. Fetch the source into a hidden build folder (needs git):
+
+       git clone https://github.com/spoorun/gnss-linux-bridge ~/.cache/gnss-linux-bridge
+       cd ~/.cache/gnss-linux-bridge
+
+2. Build it:
+
+       cargo build --release
+
+3. Install the program and its files:
+
+       sudo install -Dm0755 target/release/gnss-bridged -t /usr/bin/
+       sudo install -Dm0644 packaging/gnss-bridged.service -t /usr/lib/systemd/system/
+       sudo install -Dm0644 packaging/gnss-bridged.sysusers /usr/lib/sysusers.d/gnss-bridged.conf
+       sudo install -Dm0644 packaging/dbus/gnss-bridged.conf -t /usr/share/dbus-1/system.d/
+       sudo install -Dm0644 packaging/gnss-bridged.conf -t /etc/
+       sudo install -Dm0644 packaging/geoclue/50-gnss-bridged.conf -t /etc/geoclue/conf.d/
+
+4. Create the group `dmail` and have D-Bus read the new policy:
+
+       sudo systemd-sysusers
+       sudo systemctl reload dbus
+
+### Option 2: build from the Arch Linux PKGBUILD
+
+The PKGBUILD (Arch's build file) is in the Xperia 1 VI port's repository:
+packages/arch/gnss-bridged/PKGBUILD in
+https://github.com/spoorun/xperia1vi-linux-port.
+
+1. Make a hidden build folder and download the PKGBUILD into it:
+
+       mkdir -p ~/.cache/gnss-bridged-pkg && cd ~/.cache/gnss-bridged-pkg
        curl -fsSLo PKGBUILD https://raw.githubusercontent.com/spoorun/xperia1vi-linux-port/main/packages/arch/gnss-bridged/PKGBUILD
 
-2. Build the package (needs git and rust):
+2. Build and install the package (makepkg fetches git and rust if they are
+   missing, and asks for your password to install):
 
-       makepkg
+       makepkg -si
 
-3. Install it:
+### After installing (both options)
 
-       sudo pacman -U gnss-bridged-[0-9]*.pkg.tar.*
-
-4. Restart GeoClue, so that it reads the new drop-in:
+1. Restart GeoClue, so that it reads the new drop-in:
 
        sudo systemctl try-restart geoclue.service
 
-5. Start the service, and start it at every boot:
+2. Start the service, and start it at every boot:
 
        sudo systemctl enable --now gnss-bridged.service
 
-6. Check that it is ready:
+3. Check that it is ready:
 
        sudo journalctl -b -u gnss-bridged.service
 
-7. For Droidloom: add your user to group dmail, then log out and in again:
+4. For Droidloom: add your user to group `dmail`, then log out and in
+   again:
 
        sudo usermod -aG dmail "$USER"
 
-8. Try it: open a map app, or ask GeoClue directly:
+5. Try it: open a map app, or ask GeoClue directly:
 
        /usr/lib/geoclue-2.0/demos/where-am-i -a 8 -t 60
-
-On other distributions, build it from source (see Build) and install the
-files from packaging/ by hand: the program to /usr/bin, the service to
-/usr/lib/systemd/system, the D-Bus policy to /usr/share/dbus-1/system.d,
-the group file to /usr/lib/sysusers.d, gnss-bridged.conf to /etc and the
-GeoClue drop-in to /etc/geoclue/conf.d.
 
 ## Usage
 
@@ -202,14 +234,6 @@ GeoClue drop-in to /etc/geoclue/conf.d.
 4. It needs root (for the moment).
 5. Qualcomm only so far, as client type 1: the tested modem (on SM8650)
    refuses type 3.
-
-## Build
-
-Rust 1.88 or later:
-
-    cargo build --release
-
-The program is then `target/release/gnss-bridged`.
 
 ## Origin and licence
 

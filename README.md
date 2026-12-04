@@ -13,16 +13,31 @@ Independent project; not made or endorsed by Qualcomm.
 
 ## Status
 
-Not yet written. First target: Sony Xperia 1 VI (pdx245, Snapdragon 8
-Gen 3, SM8650) running Arch Linux ARM, as part of
+Started 4 December 2026. For now there is one command, `qlocationd probe`:
+it finds the modem's location service (QMI service 16) and reads the
+engine lock, the operation mode and the predicted-orbit (XTRA) data the
+engine holds. It changes nothing on the modem. The daemon itself is still
+to come (to-do list below). First target: Sony Xperia 1 VI (pdx245,
+Snapdragon 8 Gen 3, SM8650) running Arch Linux ARM, as part of
 https://github.com/spoorun/xperia1vi-linux-port.
+
+## Build
+
+Rust 1.88 or later:
+
+    cargo build --release
+
+The program is then `target/release/qlocationd`.
 
 ## Origin and licence
 
 The location code will be built on phonewave's dmail
 (https://github.com/denialwm/phonewave, services/modem/dmail), which is MIT licensed
 ("Copyright (c) 2026 Phonewave contributors"). Every file built from it
-keeps that notice and says so.
+keeps that notice and says so. So far src/qrtr.rs, src/qmi.rs and
+src/location.rs are dmail's files, copied unchanged from phonewave commit
+f4a20ad with a header saying so; dmail's licence text is in
+LICENSES/MIT-phonewave.txt.
 
 This project as a whole is licensed under the GNU General Public License,
 version 3 or (at your option) any later version (GPL-3.0-or-later); see

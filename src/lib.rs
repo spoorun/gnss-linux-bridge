@@ -1,0 +1,10 @@
+// qlocationd: location daemon for Qualcomm phones.
+// Copyright (C) 2026 Störm (spoorun) assisted by Claude.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// qrtr.rs, qmi.rs and location.rs are phonewave's dmail code under the MIT
+// licence (see each file's header and LICENSES/MIT-phonewave.txt).
+
+pub mod location;
+pub mod qmi;
+pub mod qrtr;

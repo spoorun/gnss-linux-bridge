@@ -6,7 +6,7 @@
 // Copyright (c) 2026 Phonewave contributors. MIT License, kept in
 // LICENSES/MIT-phonewave.txt.
 //
-// Changed for gnss-bridged by Störm (spoorun) assisted by Claude, 4 December
+// Changed for gnss-bridged by Störm (spoorun), 4 December
 // 2026 (these changes GPL-3.0-or-later): only dmail's Location1 interface
 // is kept (Fix, Satellite, LocationProps, Location, the publisher's
 // Location part, follow_names); dmail's Modem1, Data1, Messages1 and Voice1

@@ -262,4 +262,4 @@ details.
 
 ## Authors
 
-Störm (spoorun) assisted by Claude.
+Störm (spoorun), including assistance from Claude.

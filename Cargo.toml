@@ -6,7 +6,7 @@ rust-version = "1.88"
 description = "Bridges a GNSS engine to GeoClue (NMEA) and Droidloom (org.dmail.Location1); first backend: Qualcomm modems over QRTR"
 license = "GPL-3.0-or-later AND MIT"
 repository = "https://github.com/spoorun/gnss-linux-bridge"
-authors = ["Störm (spoorun) assisted by Claude"]
+authors = ["Störm (spoorun)"]
 
 # The same libraries, at the same versions, as phonewave's dmail, from which
 # src/qrtr.rs, src/qmi.rs, src/location.rs and src/bus.rs come.

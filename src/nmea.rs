@@ -4,7 +4,7 @@
 // Copyright (c) 2026 Phonewave contributors. MIT License, kept in
 // LICENSES/MIT-phonewave.txt.
 //
-// Changed for gnss-bridged by Störm (spoorun) assisted by Claude, 4 December
+// Changed for gnss-bridged by Störm (spoorun), 4 December
 // 2026 (these changes GPL-3.0-or-later): the socket path is a parameter
 // instead of dmail's /run/dmail/nmea.sock; readers are reported to the
 // caller as they come and go (ReaderEvent) instead of as dmail's bus

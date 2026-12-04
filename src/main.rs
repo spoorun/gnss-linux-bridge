@@ -27,9 +27,10 @@ use qlocationd::loc_extra;
 use qlocationd::location::{self, Report, Satellite};
 use qlocationd::qmi::{Client, Message, service};
 use qlocationd::qrtr::{self, Addr};
+use qlocationd::xtra;
 
 const USAGE: &str = "usage: qlocationd probe
-       qlocationd test-session [--client-type 1|3] [MINUTES]
+       qlocationd test-session [--client-type 1|3] [--xtra DIR] [MINUTES]
        qlocationd lock
 
 probe         find the modem's location service (QMI service 16) and read
@@ -41,7 +42,10 @@ test-session  unlock the engine, register for reports as the given client
               give the engine the time, run one session for up to MINUTES
               (default 10; Ctrl+C ends it sooner), print what the engine
               reports without any position, then stop the session and lock
-              the engine again.
+              the engine again. With --xtra, predicted orbits (XTRA) are
+              given too: the file kept in DIR if under a day old, else one
+              downloaded with curl from Qualcomm's servers
+              (path1-3.xtracloud.net, as dmail) and kept there.
 lock          lock the engine (if a test session was cut off).";
 
 /// dmail's session id.
@@ -67,7 +71,7 @@ fn main() -> ExitCode {
     match args.as_slice() {
         ["probe"] => async_io::block_on(probe()),
         ["test-session", rest @ ..] => match session_args(rest) {
-            Some((client_type, minutes)) => async_io::block_on(test_session(client_type, minutes)),
+            Some(a) => async_io::block_on(test_session(a)),
             None => usage(),
         },
         ["lock"] => async_io::block_on(lock()),
@@ -75,22 +79,47 @@ fn main() -> ExitCode {
     }
 }
 
-/// `[--client-type 1|3] [MINUTES]`: the client type and the minutes.
-fn session_args(rest: &[&str]) -> Option<(u32, u64)> {
-    let (client_type, rest) = match rest {
-        ["--client-type", t, rest @ ..] => match *t {
-            "1" => (1, rest),
-            "3" => (3, rest),
+#[derive(Debug, PartialEq)]
+struct SessionArgs {
+    client_type: u32,
+    xtra_dir: Option<std::path::PathBuf>,
+    minutes: u64,
+}
+
+/// `[--client-type 1|3] [--xtra DIR] [MINUTES]`, options in any order.
+fn session_args(mut rest: &[&str]) -> Option<SessionArgs> {
+    let mut a = SessionArgs {
+        client_type: 3,
+        xtra_dir: None,
+        minutes: 10,
+    };
+    let mut minutes = None;
+    loop {
+        rest = match rest {
+            [] => break,
+            ["--client-type", t, more @ ..] => {
+                a.client_type = match *t {
+                    "1" => 1,
+                    "3" => 3,
+                    _ => return None,
+                };
+                more
+            }
+            ["--xtra", dir, more @ ..] => {
+                a.xtra_dir = Some(dir.into());
+                more
+            }
+            [m, more @ ..] if minutes.is_none() => {
+                minutes = Some(m.parse::<u64>().ok().filter(|m| (1..=60).contains(m))?);
+                more
+            }
             _ => return None,
-        },
-        _ => (3, rest),
-    };
-    let minutes = match rest {
-        [] => 10,
-        [m] => m.parse::<u64>().ok().filter(|m| (1..=60).contains(m))?,
-        _ => return None,
-    };
-    Some((client_type, minutes))
+        };
+    }
+    if let Some(m) = minutes {
+        a.minutes = m;
+    }
+    Some(a)
 }
 
 fn usage() -> ExitCode {
@@ -221,8 +250,16 @@ async fn lock_engine(ctl: &Client) -> bool {
     }
 }
 
-async fn test_session(client_type: u32, minutes: u64) -> ExitCode {
+async fn test_session(a: SessionArgs) -> ExitCode {
     catch_signals();
+    // The file first: downloading blocks, and should not hold up a session.
+    let orbits = match &a.xtra_dir {
+        None => None,
+        Some(dir) => match xtra_file(dir) {
+            Some(data) => Some(data),
+            None => return ExitCode::FAILURE,
+        },
+    };
     let Some(addr) = find_loc().await else {
         return ExitCode::FAILURE;
     };
@@ -241,7 +278,7 @@ async fn test_session(client_type: u32, minutes: u64) -> ExitCode {
 
     print_lock(&ctl, "engine lock after unlocking").await;
 
-    let ran = run_session(addr, &ctl, client_type, minutes).await;
+    let ran = run_session(addr, &ctl, a.client_type, orbits.as_deref(), a.minutes).await;
     let locked = lock_engine(&ctl).await;
     if ran && locked {
         ExitCode::SUCCESS
@@ -264,7 +301,13 @@ struct Seen {
 
 /// Registers, gives the time, starts the session, prints until the time is
 /// up or a signal comes, and stops it. Whether it started.
-async fn run_session(addr: Addr, ctl: &Client, client_type: u32, minutes: u64) -> bool {
+async fn run_session(
+    addr: Addr,
+    ctl: &Client,
+    client_type: u32,
+    orbits: Option<&[u8]>,
+    minutes: u64,
+) -> bool {
     let Some(session) = client(addr) else {
         return false;
     };
@@ -281,6 +324,10 @@ async fn run_session(addr: Addr, ctl: &Client, client_type: u32, minutes: u64) -
         return false;
     }
     say!("session started: up to {minutes} min, a summary every 15 s; Ctrl+C ends it sooner");
+    let mut orbits_given = false;
+    if let Some(data) = orbits {
+        orbits_given = give_orbits(ctl, data).await;
+    }
 
     let started = Instant::now();
     let end = started + Duration::from_secs(minutes * 60);
@@ -310,7 +357,25 @@ async fn run_session(addr: Addr, ctl: &Client, client_type: u32, minutes: u64) -
                 say!("QMI socket: {e}");
                 break;
             }
-            Some(Ok(msg)) => on_message(ctl, &msg, &mut seen, started.elapsed()).await,
+            Some(Ok(msg)) => {
+                if msg.id == location::XTRA_WANTED {
+                    let t = started.elapsed().as_secs();
+                    match orbits {
+                        None => say!(
+                            "{t:>4} s  the engine asks for predicted orbits (XTRA): none given in this test"
+                        ),
+                        Some(_) if orbits_given => {
+                            say!("{t:>4} s  the engine asks for predicted orbits (XTRA) again")
+                        }
+                        Some(data) => {
+                            say!("{t:>4} s  the engine asks for predicted orbits (XTRA)");
+                            orbits_given = give_orbits(ctl, data).await;
+                        }
+                    }
+                } else {
+                    on_message(ctl, &msg, &mut seen, started.elapsed()).await;
+                }
+            }
         }
     }
     summary(&seen, started.elapsed());
@@ -376,10 +441,6 @@ async fn on_message(ctl: &Client, msg: &Message, seen: &mut Seen, t: Duration) {
             }
         }
         location::INJECT_TIME_WANTED => give_time(ctl, "the engine asks for the time: ").await,
-        location::XTRA_WANTED => say!(
-            "{:>4} s  the engine asks for predicted orbits (XTRA): none given in this test",
-            t.as_secs()
-        ),
         location::ENGINE_STATE | location::FIX_SESSION_STATE => {
             let what = if msg.id == location::ENGINE_STATE {
                 "engine state"
@@ -468,6 +529,60 @@ async fn give_time(ctl: &Client, why: &str) {
     }
 }
 
+/// The XTRA file kept in `dir` if under a day old, else a fresh download
+/// kept there. None (printed) if neither works.
+fn xtra_file(dir: &std::path::Path) -> Option<Vec<u8>> {
+    if let Some(data) = xtra::fresh(dir) {
+        say!(
+            "predicted orbits file: kept, {} KiB ({})",
+            data.len() / 1024,
+            xtra::path(dir).display()
+        );
+        return Some(data);
+    }
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        say!("predicted orbits folder {}: {e}", dir.display());
+        return None;
+    }
+    say!("predicted orbits file: downloading from Qualcomm's servers…");
+    match xtra::download(dir) {
+        Ok(data) => {
+            say!(
+                "predicted orbits file: downloaded, {} KiB ({})",
+                data.len() / 1024,
+                xtra::path(dir).display()
+            );
+            Some(data)
+        }
+        Err(e) => {
+            say!("predicted orbits file: {e}");
+            None
+        }
+    }
+}
+
+/// Gives the engine the orbits and reads back what they cover. Whether the
+/// engine took them.
+async fn give_orbits(ctl: &Client, data: &[u8]) -> bool {
+    let started = Instant::now();
+    if let Err(e) = location::inject_xtra(ctl, data).await {
+        say!("giving predicted orbits: {e}");
+        return false;
+    }
+    let secs = started.elapsed().as_secs_f32();
+    match location::xtra_validity(ctl).await {
+        Ok(Some((start, hours))) => {
+            let ago = unix_now().saturating_sub(start) / 3600;
+            say!(
+                "gave predicted orbits in {secs:.1} s: they cover {hours} h, starting {ago} h ago"
+            );
+        }
+        Ok(None) => say!("gave predicted orbits in {secs:.1} s, but the engine reports none"),
+        Err(e) => say!("gave predicted orbits in {secs:.1} s; reading what they cover: {e}"),
+    }
+    true
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -514,11 +629,24 @@ mod tests {
 
     #[test]
     fn session_arguments() {
-        assert_eq!(session_args(&[]), Some((3, 10)));
-        assert_eq!(session_args(&["5"]), Some((3, 5)));
-        assert_eq!(session_args(&["--client-type", "1"]), Some((1, 10)));
-        assert_eq!(session_args(&["--client-type", "1", "20"]), Some((1, 20)));
+        let a = |t, x: Option<&str>, m| SessionArgs {
+            client_type: t,
+            xtra_dir: x.map(Into::into),
+            minutes: m,
+        };
+        assert_eq!(session_args(&[]), Some(a(3, None, 10)));
+        assert_eq!(session_args(&["5"]), Some(a(3, None, 5)));
+        assert_eq!(session_args(&["--client-type", "1"]), Some(a(1, None, 10)));
+        assert_eq!(
+            session_args(&["--client-type", "1", "--xtra", "/d", "20"]),
+            Some(a(1, Some("/d"), 20))
+        );
+        assert_eq!(
+            session_args(&["20", "--xtra", "/d"]),
+            Some(a(3, Some("/d"), 20))
+        );
         assert_eq!(session_args(&["--client-type", "2"]), None);
+        assert_eq!(session_args(&["--xtra"]), None);
         assert_eq!(session_args(&["0"]), None);
         assert_eq!(session_args(&["61"]), None);
         assert_eq!(session_args(&["5", "6"]), None);

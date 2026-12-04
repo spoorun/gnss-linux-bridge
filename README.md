@@ -22,7 +22,7 @@ for bringing the modem's GNSS engine up:
   on the Xperia 1 VI, 4 December 2026: service version 2 on node 0; engine
   lock "all"; operation mode "standalone"; XTRA data 72 h long, starting
   525 h earlier (long expired).
-- `qlocationd test-session [--client-type 1|3] [MINUTES]` unlocks the
+- `qlocationd test-session [--client-type 1|3] [--xtra DIR] [MINUTES]` unlocks the
   engine, registers for reports as client type 3 (privileged; or 1,
   application framework, as Qualcomm's own HAL does) with the client string
   "HAL", gives the engine the time if the clock is synchronised, runs one
@@ -35,7 +35,15 @@ for bringing the modem's GNSS engine up:
   Qualcomm's interface makes the string mandatory for privileged clients.
   The engine then read back as unlocked although the lock request
   succeeded; probe and test-session now print every field of the lock
-  reading.
+  reading. Second run, with the string "HAL": type 3 still refused (0x0030),
+  type 1 accepted; locking read back correctly both times. The type 1
+  session ran 10 minutes without XTRA and got no fix: up to 7 satellites
+  heard (GPS and GLONASS only), strongest signal 21 to 31 dB-Hz, none used;
+  the engine timed out at 255 s and 510 s and searched again, and asked for
+  XTRA at the start and at 600 s. `--xtra DIR` now gives it XTRA data: the
+  file kept in DIR if under a day old, else one downloaded with curl from
+  path1-3.xtracloud.net/xtra3grcej.bin (dmail's list, from the OnePlus 12R's
+  stock xtra-daemon) and kept in DIR.
 - `qlocationd lock` locks the engine, should a test session be cut off.
 
 First target: Sony Xperia 1 VI (pdx245, Snapdragon 8 Gen 3, SM8650)
@@ -55,8 +63,8 @@ The program is then `target/release/qlocationd`.
 The location code will be built on phonewave's dmail
 (https://github.com/denialwm/phonewave, services/modem/dmail), which is MIT licensed
 ("Copyright (c) 2026 Phonewave contributors"). Every file built from it
-keeps that notice and says so. So far src/qrtr.rs, src/qmi.rs and
-src/location.rs are dmail's files, copied unchanged from phonewave commit
+keeps that notice and says so. So far src/qrtr.rs, src/qmi.rs,
+src/location.rs and src/xtra.rs are dmail's files, copied unchanged from phonewave commit
 f4a20ad with a header saying so; dmail's licence text is in
 LICENSES/MIT-phonewave.txt.
 

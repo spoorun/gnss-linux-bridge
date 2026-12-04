@@ -43,6 +43,10 @@ const XTRA_RETRY: Duration = Duration::from_secs(3600);
 /// 4 December 2026) does not restart it; as titan2-gnss does (Störm, answer
 /// 525).
 const GRACE: Duration = Duration::from_secs(10);
+/// How often a running session is summed up in the log (satellites heard,
+/// used, accuracy; never a position): before the first fix, and after it.
+const SUMMARY_SEARCHING: Duration = Duration::from_secs(30);
+const SUMMARY_FIXED: Duration = Duration::from_secs(300);
 const DOWNLOAD_TIMEOUT: &str = "30";
 const MAX_SIZE: &str = "1048576";
 
@@ -64,6 +68,10 @@ struct Session {
     client: Rc<Client>,
     _forward: Task<()>,
     first_fix: bool,
+    /// The last fix's satellites used and accuracy (metres, 68%).
+    last_used: u32,
+    last_accuracy: Option<f64>,
+    last_summary: Instant,
     status: Option<u32>,
     started: Instant,
     /// The engine's last satellite list, and the signals its last fix used.
@@ -194,6 +202,7 @@ async fn main_loop(settings: Settings, ex: Rc<LocalExecutor<'static>>) -> ExitCo
         if let Some(ev) = ev {
             d.on_event(ev).await;
         }
+        d.summarise();
         if d.stop_at.is_some_and(|at| Instant::now() >= at) {
             d.stop_at = None;
             if d.readers.is_empty() {
@@ -362,6 +371,38 @@ impl Daemon {
         }
     }
 
+    /// Sums up the running session in the log every SUMMARY_SEARCHING
+    /// before the first fix and every SUMMARY_FIXED after it.
+    fn summarise(&mut self) {
+        let Some(s) = &mut self.session else {
+            return;
+        };
+        let every = if s.first_fix {
+            SUMMARY_FIXED
+        } else {
+            SUMMARY_SEARCHING
+        };
+        if s.last_summary.elapsed() < every {
+            return;
+        }
+        s.last_summary = Instant::now();
+        let heard = heard(&s.satellites);
+        if s.first_fix {
+            log(format!(
+                "after {} s: used {}, accuracy {}; {heard}",
+                s.started.elapsed().as_secs(),
+                s.last_used,
+                s.last_accuracy
+                    .map_or("unknown".into(), |a| format!("±{a:.0} m"))
+            ));
+        } else {
+            log(format!(
+                "searching for {} s: {heard}",
+                s.started.elapsed().as_secs()
+            ));
+        }
+    }
+
     /// A reader came: a pending stop is called off.
     fn keep_running(&mut self) {
         if self.stop_at.take().is_some() && self.session.is_some() {
@@ -408,6 +449,9 @@ impl Daemon {
                     client,
                     _forward: forward,
                     first_fix: false,
+                    last_used: 0,
+                    last_accuracy: None,
+                    last_summary: Instant::now(),
                     status: None,
                     started: Instant::now(),
                     satellites: Vec::new(),
@@ -455,6 +499,8 @@ impl Daemon {
                     s.status = Some(r.status);
                 }
                 if r.is_fix() {
+                    s.last_used = r.used;
+                    s.last_accuracy = r.accuracy.map(|a| f64::from(a) * bus::to_68(r.confidence));
                     if !s.first_fix {
                         s.first_fix = true;
                         log(format!(
@@ -484,17 +530,16 @@ impl Daemon {
                 let Some(s) = &mut self.session else {
                     return;
                 };
-                let Some(b) = &self.bus else {
-                    return;
-                };
                 if let Some(list) = location::parse_satellites(&msg) {
                     s.satellites = list;
-                    let tracked = location::tracked(&s.satellites);
-                    let satellites = bus::bus_satellites(&s.satellites, &s.used);
-                    b.update_location(|p| {
-                        p.satellites_tracked = tracked;
-                        p.satellites = satellites;
-                    });
+                    if let Some(b) = &self.bus {
+                        let tracked = location::tracked(&s.satellites);
+                        let satellites = bus::bus_satellites(&s.satellites, &s.used);
+                        b.update_location(|p| {
+                            p.satellites_tracked = tracked;
+                            p.satellites = satellites;
+                        });
+                    }
                 }
             }
             location::INJECT_TIME_WANTED => {
@@ -574,6 +619,43 @@ impl Daemon {
             Err(e) => log(format!("gave XTRA; reading what it covers: {e}")),
         }
     }
+}
+
+/// Satellites heard, by system, and the strongest signal: one log phrase.
+fn heard(satellites: &[location::Satellite]) -> String {
+    let mut seen: Vec<(u32, u16)> = Vec::new();
+    let mut by_system: Vec<(&str, u32)> = Vec::new();
+    for s in satellites.iter().filter(|s| s.tracked) {
+        if seen.contains(&(s.system, s.id)) {
+            continue;
+        }
+        seen.push((s.system, s.id));
+        let name = location::system_name(s.system).unwrap_or("other");
+        match by_system.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, c)) => *c += 1,
+            None => by_system.push((name, 1)),
+        }
+    }
+    let best = satellites
+        .iter()
+        .filter(|s| s.tracked)
+        .filter_map(|s| s.cn0)
+        .fold(None, |b: Option<f32>, v| Some(b.map_or(v, |b| b.max(v))));
+    let systems = by_system
+        .iter()
+        .map(|(n, c)| format!("{n} {c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "heard {}{}; strongest {}",
+        seen.len(),
+        if systems.is_empty() {
+            String::new()
+        } else {
+            format!(" ({systems})")
+        },
+        best.map_or("none".into(), |v| format!("{v:.0} dB-Hz"))
+    )
 }
 
 /// The service's address now, logged if missing.
@@ -685,5 +767,44 @@ fn catch_signals() {
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sat(system: u32, id: u16, tracked: bool, cn0: Option<f32>) -> location::Satellite {
+        location::Satellite {
+            system,
+            id,
+            tracked,
+            ephemeris: false,
+            almanac: false,
+            elevation: None,
+            azimuth: None,
+            cn0,
+            channel: None,
+            signal: 0,
+        }
+    }
+
+    #[test]
+    fn heard_counts_each_tracked_satellite_once() {
+        let list = [
+            sat(1, 5, true, Some(31.0)),
+            sat(1, 5, true, Some(24.0)), // a second signal of the same one
+            sat(5, 3, true, Some(28.0)),
+            sat(2, 301, false, Some(40.0)), // not tracked
+        ];
+        assert_eq!(
+            heard(&list),
+            format!(
+                "heard 2 ({} 1, {} 1); strongest 31 dB-Hz",
+                location::system_name(1).unwrap(),
+                location::system_name(5).unwrap()
+            )
+        );
+        assert_eq!(heard(&[]), "heard 0; strongest none");
     }
 }

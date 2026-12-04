@@ -23,21 +23,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_io::Timer;
 use futures_lite::future;
 
+use qlocationd::loc_extra;
 use qlocationd::location::{self, Report, Satellite};
 use qlocationd::qmi::{Client, Message, service};
 use qlocationd::qrtr::{self, Addr};
 
 const USAGE: &str = "usage: qlocationd probe
-       qlocationd test-session [MINUTES]
+       qlocationd test-session [--client-type 1|3] [MINUTES]
        qlocationd lock
 
 probe         find the modem's location service (QMI service 16) and read
-              the engine lock, the operation mode and the predicted-orbit
-              (XTRA) data the engine holds. Read-only.
-test-session  unlock the engine, give it the time, run one session for up
-              to MINUTES (default 10; Ctrl+C ends it sooner), print what
-              the engine reports without any position, then stop the
-              session and lock the engine again.
+              the engine lock (every field), the operation mode and the
+              predicted-orbit (XTRA) data the engine holds. Read-only.
+test-session  unlock the engine, register for reports as the given client
+              type (3, privileged, by default; 1, application framework,
+              as Qualcomm's own HAL does) with the client string \"HAL\",
+              give the engine the time, run one session for up to MINUTES
+              (default 10; Ctrl+C ends it sooner), print what the engine
+              reports without any position, then stop the session and lock
+              the engine again.
 lock          lock the engine (if a test session was cut off).";
 
 /// dmail's session id.
@@ -62,14 +66,31 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["probe"] => async_io::block_on(probe()),
-        ["test-session"] => async_io::block_on(test_session(10)),
-        ["test-session", m] => match m.parse::<u64>() {
-            Ok(m) if (1..=60).contains(&m) => async_io::block_on(test_session(m)),
-            _ => usage(),
+        ["test-session", rest @ ..] => match session_args(rest) {
+            Some((client_type, minutes)) => async_io::block_on(test_session(client_type, minutes)),
+            None => usage(),
         },
         ["lock"] => async_io::block_on(lock()),
         _ => usage(),
     }
+}
+
+/// `[--client-type 1|3] [MINUTES]`: the client type and the minutes.
+fn session_args(rest: &[&str]) -> Option<(u32, u64)> {
+    let (client_type, rest) = match rest {
+        ["--client-type", t, rest @ ..] => match *t {
+            "1" => (1, rest),
+            "3" => (3, rest),
+            _ => return None,
+        },
+        _ => (3, rest),
+    };
+    let minutes = match rest {
+        [] => 10,
+        [m] => m.parse::<u64>().ok().filter(|m| (1..=60).contains(m))?,
+        _ => return None,
+    };
+    Some((client_type, minutes))
 }
 
 fn usage() -> ExitCode {
@@ -115,12 +136,8 @@ async fn probe() -> ExitCode {
     };
     let mut ok = true;
 
-    match location::engine_lock(&loc).await {
-        Ok(lock) => say!("engine lock: {} ({lock})", location::lock_name(lock)),
-        Err(e) => {
-            say!("engine lock: {e}");
-            ok = false;
-        }
+    if !print_lock(&loc, "engine lock").await {
+        ok = false;
     }
     match location::operation_mode(&loc).await {
         Ok(mode) => say!("operation mode: {} ({mode})", location::mode_name(mode)),
@@ -162,12 +179,36 @@ async fn lock() -> ExitCode {
     }
 }
 
-/// Locks the engine and reads the lock back. Whether it is locked.
+/// Prints every field of the engine lock reading on one line. Whether it
+/// could be read.
+async fn print_lock(ctl: &Client, label: &str) -> bool {
+    match loc_extra::engine_lock_details(ctl).await {
+        Ok(fields) if fields.is_empty() => {
+            say!("{label}: (no fields)");
+            true
+        }
+        Ok(fields) => {
+            say!("{label}: {}", fields.join("; "));
+            true
+        }
+        Err(e) => {
+            say!("{label}: {e}");
+            false
+        }
+    }
+}
+
+/// Locks the engine and reads the lock back, at once and again 2 s later.
+/// Whether the last reading says locked.
 async fn lock_engine(ctl: &Client) -> bool {
     if let Err(e) = location::set_engine_lock(ctl, location::LOCK_ALL).await {
         say!("locking the engine: {e} (run: qlocationd lock)");
         return false;
     }
+    say!("lock request answered: success");
+    print_lock(ctl, "engine lock just after").await;
+    Timer::after(Duration::from_secs(2)).await;
+    print_lock(ctl, "engine lock 2 s later").await;
     match location::engine_lock(ctl).await {
         Ok(lock) => {
             say!("engine lock now: {} ({lock})", location::lock_name(lock));
@@ -180,7 +221,7 @@ async fn lock_engine(ctl: &Client) -> bool {
     }
 }
 
-async fn test_session(minutes: u64) -> ExitCode {
+async fn test_session(client_type: u32, minutes: u64) -> ExitCode {
     catch_signals();
     let Some(addr) = find_loc().await else {
         return ExitCode::FAILURE;
@@ -188,12 +229,8 @@ async fn test_session(minutes: u64) -> ExitCode {
     let Some(ctl) = client(addr) else {
         return ExitCode::FAILURE;
     };
-    match location::engine_lock(&ctl).await {
-        Ok(lock) => say!("engine lock before: {} ({lock})", location::lock_name(lock)),
-        Err(e) => {
-            say!("engine lock: {e}");
-            return ExitCode::FAILURE;
-        }
+    if !print_lock(&ctl, "engine lock before").await {
+        return ExitCode::FAILURE;
     }
     if let Err(e) = location::set_engine_lock(&ctl, location::LOCK_NONE).await {
         say!("unlocking the engine: {e}");
@@ -202,7 +239,9 @@ async fn test_session(minutes: u64) -> ExitCode {
     }
     say!("engine unlocked");
 
-    let ran = run_session(addr, &ctl, minutes).await;
+    print_lock(&ctl, "engine lock after unlocking").await;
+
+    let ran = run_session(addr, &ctl, client_type, minutes).await;
     let locked = lock_engine(&ctl).await;
     if ran && locked {
         ExitCode::SUCCESS
@@ -225,15 +264,17 @@ struct Seen {
 
 /// Registers, gives the time, starts the session, prints until the time is
 /// up or a signal comes, and stops it. Whether it started.
-async fn run_session(addr: Addr, ctl: &Client, minutes: u64) -> bool {
+async fn run_session(addr: Addr, ctl: &Client, client_type: u32, minutes: u64) -> bool {
     let Some(session) = client(addr) else {
         return false;
     };
-    if let Err(e) = location::register(&session).await {
-        say!("registering for reports: {e}");
+    let kind = loc_extra::client_type_name(client_type);
+    let id = loc_extra::CLIENT_ID;
+    if let Err(e) = loc_extra::register_as(&session, client_type, id).await {
+        say!("registering for reports as client type {client_type} ({kind}), string \"{id}\": {e}");
         return false;
     }
-    say!("registered for reports (client type 3)");
+    say!("registered for reports as client type {client_type} ({kind}), string \"{id}\"");
     give_time(ctl, "").await;
     if let Err(e) = location::start(&session, SESSION).await {
         say!("starting the session: {e}");
@@ -469,5 +510,17 @@ mod tests {
             ..Report::default()
         };
         assert_eq!(accuracy_68(&r), Some(100.0));
+    }
+
+    #[test]
+    fn session_arguments() {
+        assert_eq!(session_args(&[]), Some((3, 10)));
+        assert_eq!(session_args(&["5"]), Some((3, 5)));
+        assert_eq!(session_args(&["--client-type", "1"]), Some((1, 10)));
+        assert_eq!(session_args(&["--client-type", "1", "20"]), Some((1, 20)));
+        assert_eq!(session_args(&["--client-type", "2"]), None);
+        assert_eq!(session_args(&["0"]), None);
+        assert_eq!(session_args(&["61"]), None);
+        assert_eq!(session_args(&["5", "6"]), None);
     }
 }

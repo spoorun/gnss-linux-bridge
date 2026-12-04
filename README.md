@@ -17,17 +17,25 @@ Started 4 December 2026. No daemon yet (to-do list below); three commands
 for bringing the modem's GNSS engine up:
 
 - `qlocationd probe` finds the modem's location service (QMI service 16)
-  and reads the engine lock, the operation mode and the predicted-orbit
-  (XTRA) data the engine holds. It changes nothing on the modem. First run
+  and reads the engine lock (every field), the operation mode and the
+  predicted-orbit (XTRA) data the engine holds. It changes nothing on the modem. First run
   on the Xperia 1 VI, 4 December 2026: service version 2 on node 0; engine
   lock "all"; operation mode "standalone"; XTRA data 72 h long, starting
   525 h earlier (long expired).
-- `qlocationd test-session [MINUTES]` unlocks the engine, gives it the time
-  if the clock is synchronised, runs one session for up to MINUTES (default
-  10; Ctrl+C, or the terminal closing, ends it sooner), prints what the
-  engine reports every 15 s (status, satellites heard per system, best
-  signal, satellites used, accuracy, never a position), then stops the
-  session and locks the engine again.
+- `qlocationd test-session [--client-type 1|3] [MINUTES]` unlocks the
+  engine, registers for reports as client type 3 (privileged; or 1,
+  application framework, as Qualcomm's own HAL does) with the client string
+  "HAL", gives the engine the time if the clock is synchronised, runs one
+  session for up to MINUTES (default 10; Ctrl+C, or the terminal closing,
+  ends it sooner), prints what the engine reports every 15 s (status,
+  satellites heard per system, best signal, satellites used, accuracy,
+  never a position), then stops the session and locks the engine again.
+  First run, 4 December 2026, without the client string (as dmail sends
+  it): registration refused with QMI error 0x0030 (invalid argument);
+  Qualcomm's interface makes the string mandatory for privileged clients.
+  The engine then read back as unlocked although the lock request
+  succeeded; probe and test-session now print every field of the lock
+  reading.
 - `qlocationd lock` locks the engine, should a test session be cut off.
 
 First target: Sony Xperia 1 VI (pdx245, Snapdragon 8 Gen 3, SM8650)

@@ -82,8 +82,8 @@ the modem's GNSS engine up and check it:
   properties carry the state, the fix, its accuracies and the satellite
   list, as dmail's do. packaging/dbus/gnss-bridged.conf (dmail's policy) lets
   root own the name and group `dmail` call it; packaging/gnss-bridged.sysusers
-  makes the group. Checked on a private bus with busctl, 4 December 2026;
-  not yet on the phone.
+  makes the group. Checked on a private bus with busctl, then on the Xperia 1 VI
+  with OsmAnd and Organic Maps in Droidloom, 4 December 2026.
 - `gnss-bridged should-start` answers the settings' autostart; the service
   (packaging/gnss-bridged.service) asks it before starting.
 
@@ -131,14 +131,15 @@ LICENSE.
    modem GPS source stays off. Done; tested on the Xperia 1 VI, 4 December
    2026.
 5. `org.dmail.Location1` on the system bus (name `org.dmail`, path
-   `/org/dmail`), open to group `dmail`, for Droidloom. Written; checked on
-   a private bus; not yet tested with Droidloom.
+   `/org/dmail`), open to group `dmail`, for Droidloom. Done; tested on the
+   Xperia 1 VI with OsmAnd and Organic Maps in Droidloom, 4 December 2026.
 6. A warning at start if ModemManager lists GPS on the modem, since
    ModemManager and this daemon must not both drive the engine.
 7. systemd service, system user, D-Bus policy, Arch Linux package. Service
    (packaging/gnss-bridged.service, running as root for now), D-Bus policy
    and group written; the Arch recipe is in xperia1vi-linux-port,
-   packages/arch/gnss-bridged. Not yet installed.
+   packages/arch/gnss-bridged. Installed and running at boot on the
+   Xperia 1 VI since 4 December 2026.
 8. Later: a rough starting position for the engine from beaconDB.
 9. Later: optional sharing of positions with other devices on chosen local
    networks (NMEA over TCP, announced through Avahi), off by default and
